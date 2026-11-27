@@ -102,6 +102,7 @@ try {
       { tool: 'computer', args: { tabId: 1, action: 'double_click', ref: 'issued-ref' } },
       { tool: 'computer', args: { tabId: 1, action: 'left_click', coordinate: [3, 4] } },
       { tool: 'navigate', args: { tabId: 1, url: 'https://example.test/?token=SECRET' } },
+      { tool: 'wait_for', args: { tabId: 1, isolatedPredicate: 'document.body.textContent' } },
       { tool: 'wait_for', args: { tabId: 1, predicate: 'window.mutations++' } },
     ]) {
       const recorder = new RecipeRecording(call, store); const start = await recorder.start(1); await capture(recorder);

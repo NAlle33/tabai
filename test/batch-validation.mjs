@@ -198,6 +198,7 @@ check("batch cap is 50 steps", BATCH_MAX_STEPS === 50);
     connected: true, pendingCount: 0, configurePanel() {}, activity: () => ({ calls: [] }),
     async call(tool, args) {
       bridgeCalls.push({ tool, args });
+      if (tool === 'get_page_text') return { text: 'legacy unbound text' };
       return tool === "health" ? { extVersion: EXTENSION_VERSION, capabilities } : { ok: true };
     },
   };
@@ -209,6 +210,13 @@ check("batch cap is 50 steps", BATCH_MAX_STEPS === 50);
   await server.connect(serverTransport);
   await client.connect(clientTransport);
   try {
+    const legacy = await client.callTool({ name: 'get_page_text', arguments: { tabId: 1 } });
+    check('get_page_text keeps the legacy response', !legacy.isError && JSON.parse(legacy.content[0].text).text === 'legacy unbound text');
+    const paged = { tool: 'get_page_text', args: { tabId: 1, limit: 2 } };
+    for (const request of [{ name: 'get_page_text', arguments: paged.args }, { name: 'browser_batch', arguments: { actions: [paged] } }]) {
+      const refused = await client.callTool(request);
+      check(`${request.name} refuses unbound page text from an older extension`, refused.isError === true && /Reload the Tabai extension/.test(refused.content[0].text) && !refused.content[0].text.includes('legacy unbound text'));
+    }
     const pointerStep = { tool: "computer", args: { tabId: 1, action: "left_click", pointerMode: "browser", ref: "ref_1" } };
     const leading = { tool: "form_input", args: { tabId: 1, ref: "ref_2", value: "first" } };
     bridgeCalls.length = 0;

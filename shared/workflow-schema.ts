@@ -132,7 +132,7 @@ export function bindParameters(actions: Action[], definitions: Parameters = {}, 
   return actions.map((action) => {
     const nestedExpectation = action.args?.expect as { predicate?: unknown } | undefined;
     if ((action.tool === "javascript_tool" && isBinding(action.args?.text)) ||
-        (action.tool === "wait_for" && isBinding(action.args?.predicate)) || isBinding(action.expect?.predicate) ||
+        (action.tool === "wait_for" && (isBinding(action.args?.predicate) || isBinding(action.args?.isolatedPredicate))) || isBinding(action.expect?.predicate) ||
         isBinding(nestedExpectation?.predicate))
       throw new Error("Parameters cannot be substituted into executable JavaScript or predicates; use typed expectations");
     // Tool names are the recipe's fixed program, not a parameterized input.

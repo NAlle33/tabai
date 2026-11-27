@@ -390,13 +390,16 @@ export function readNetworkInPage(): {
 
 /** get_page_text: readable text of the page. A single <article> is the content;
  *  several (a listing page) mean none of them is — fall back to main/body. */
-export function extractPageText(): string {
+export function extractPageText(page?: { offset: number; limit: number; expectedUrl?: string } | null) {
+  if (page?.expectedUrl !== undefined && location.href !== page.expectedUrl) return null;
   const articles = document.querySelectorAll("article");
   const root =
     (articles.length === 1 ? articles[0] : null) ||
     document.querySelector("main") ||
     document.body;
   const text = (root as HTMLElement | null)?.innerText ?? "";
+  if (page) return { text: text.slice(page.offset, page.offset + page.limit), offset: page.offset, totalChars: text.length,
+    title: document.title.slice(0, 300), url: location.href };
   const MAX = 100_000;
   return text.length > MAX ? text.slice(0, MAX) + "\n…(truncated)" : text;
 }

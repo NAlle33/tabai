@@ -55,6 +55,7 @@ export async function waitInTab(
     throw new Error("wait_for stableForMs must be a non-negative finite number");
   }
   const stableForMs = Math.min(270_000, options?.stableForMs ?? 0);
+  const isPredicate = kind === "predicate" || kind === "isolatedPredicate";
   const startedAt = Date.now();
   const deadline = startedAt + timeoutMs;
   // The last retryable predicate error, so a timeout says WHY it never settled
@@ -114,7 +115,7 @@ export async function waitInTab(
       let probeError = false;
       let documentChanged = false;
       try {
-        if (kind === "predicate") {
+        if (isPredicate) {
           const scope = { sessionId, tabId, deadline, isStopped: () => stopped, expired: timeoutError };
           if (!predicateValidated) {
             unfinishedProbe.phase = "compilation";
@@ -126,7 +127,8 @@ export async function waitInTab(
           const evaluated = await evaluateInPage<WaitProbeResult>({
             ...scope,
             func: checkWaitForInPage,
-            args: [kind, value],
+            args: ["predicate", value],
+            world: kind === "isolatedPredicate" ? "isolated" : "main",
             awaitPromise: false,
           });
           // A result from a document that has since been replaced is discarded:
@@ -147,7 +149,7 @@ export async function waitInTab(
         // A terminal evaluator failure can follow a DISPATCHED predicate, so it
         // must bypass the loading/frame-replacement retry below: a page that is
         // still loading is no evidence that the predicate did not run.
-        if (kind === "predicate" && !(error instanceof PreDispatchError)) throw error;
+        if (isPredicate && !(error instanceof PreDispatchError)) throw error;
         probeError = true;
         const cause = error instanceof PreDispatchError ? error.reason : error;
         // Recheck membership/existence before classifying an injection failure.

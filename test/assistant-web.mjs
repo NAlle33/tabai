@@ -250,8 +250,15 @@ try {
         }
         if (name === 'resolve_target') return { ref: 'opaque-1', documentId: state.documentId };
         if (name === 'computer') { if (options.clickFails) throw new Error('transport closed'); return { ok: true }; }
-        if (name === 'get_page_text') return { text: 'Kassa. Att betala 499 kr. ' + 'x'.repeat(13_000) };
-        if (name === 'read_page') return { elements: '[ref_7] button "Köp nu"' };
+        if (name === 'get_page_text') {
+          const text = options.pageText ?? 'Kassa. Att betala 499 kr. ' + 'x'.repeat(13_000);
+          if (options.oldPageText) return { text };
+          const tab = state.tabs.find(tab => tab.tabId === args.tabId);
+          if (options.reloadOnText) { state.documentId = 'doc-reloaded'; tab.title = 'Ny titel'; }
+          return { text: text.slice(args.offset, args.offset + args.limit), offset: args.offset, totalChars: text.length,
+            url: tab.url, title: tab.title, documentId: state.documentId };
+        }
+        if (name === 'read_page') return { elements: '[ref_7] button "Köp nu"', frames: [{ frameId: 0, documentId: options.listingDocument ?? state.documentId }] };
         if (name === 'form_input' || name === 'wait_for' || name === 'tab_switch' || name === 'find') return { ok: true, matches: '' };
         if (name === 'print_to_pdf') return state.pdf;
         if (name === 'screenshot') {
@@ -276,13 +283,44 @@ try {
     assert.equal(calls.filter(call => call.name === 'tabs_create_mcp').length, 0, 'searches reuse one tab');
     const opened = await web.open('https://shop.example/kassa');
     assert.equal(opened.url, 'https://shop.example/kassa'); assert.equal(opened.text.length, 12_000); assert.equal(opened.nextOffset, 12_000); assert.equal(opened.incognito, true);
-    assert.equal((await web.read(opened.tabId, 12_000)).nextOffset, undefined, 'the last chunk ends the text');
+    assert.match(opened.elements, /Köp nu/, 'the first read still includes controls');
+    const next = await web.read(opened.tabId, opened.nextOffset);
+    assert.equal(next.nextOffset, undefined, 'the last chunk ends the text');
+    assert.equal(next.text.length, opened.totalChars - 12_000);
+    assert.equal(Object.hasOwn(next, 'elements'), false);
+    assert.equal(calls.filter(call => call.name === 'read_page').length, 1, 'continuing text makes no new control scan');
+    assert.deepEqual(calls.filter(call => call.name === 'get_page_text').at(-1).args,
+      { tabId: opened.tabId, offset: 12_000, limit: 12_000, expectedUrl: opened.url, documentId: opened.documentId });
+    assert.match((await web.read(opened.tabId, next.offset, { includeElements: true })).elements, /Köp nu/, 'controls can be requested on any chunk');
     await assert.rejects(web.open('https://mail.google.com/mail/u/0/'), /Mejl och kalender/);
     assert.equal(calls.filter(call => call.name === 'navigate' && call.args.url.includes('mail.google')).length, 0, 'a mail address is never navigated');
     await assert.rejects(web.read(999), /hör inte till/, 'foreign tabs are refused');
     assert.deepEqual(web.drainActivity(), ['Sökte med DuckDuckGo: elpris idag', 'Sökte med DuckDuckGo: igen', 'Öppnade https://shop.example/kassa'], 'the activity names the search engine');
     const reopened = await web.open('https://shop.example/kassa', 1);
     assert.notEqual(reopened.tabId, 1, 'an unknown reuse id opens a new owned tab, never tab 1');
+  }
+  {
+    const old = fake({ oldPageText: true });
+    await assert.rejects(old.web.open('https://shop.example/'), /Reload the Tabai extension/, 'an older peer ignoring pagination cannot supply verified text');
+    assert(!old.calls.some(call => call.name === 'read_page'));
+    const racing = fake({ listingDocument: 'doc-2' });
+    await assert.rejects(racing.web.open('https://shop.example/'), /Sidan ändrades/, 'text and controls from different documents cannot be combined');
+    const reloaded = fake({ reloadOnText: true, pageText: 'Ny sida' });
+    const currentPage = await reloaded.web.open('https://shop.example/');
+    assert.deepEqual([currentPage.title, currentPage.text, currentPage.documentId], ['Ny titel', 'Ny sida', 'doc-reloaded'], 'a same-URL reload during the first read returns the title of the document that supplied the text');
+
+    const { web, state, calls } = fake({ pageText: 'abcdefgh' });
+    const page = await web.open('https://shop.example/', undefined, false);
+    assert.equal(page.text, 'abcdefgh'); assert.equal(page.nextOffset, undefined);
+    assert(!calls.some(call => call.name === 'read_page'), 'text-only opening skips the scan');
+    assert.equal((await web.read(page.tabId, page.totalChars)).text, '', 'an offset at the end returns an empty final chunk');
+    state.tabs[0].url += '#new';
+    await assert.rejects(web.read(page.tabId, 2), /Sidan ändrades/, 'an in-document URL change invalidates a continuation');
+    state.tabs[0].url = page.url; state.documentId = 'doc-2';
+    await assert.rejects(web.read(page.tabId, 2), /document or address changed/, 'a reload at the same address invalidates a continuation');
+    const fresh = await web.read(page.tabId, 0, { includeElements: false });
+    assert.equal(fresh.documentId, 'doc-2');
+    await assert.rejects(web.read(page.tabId, 2, { documentId: page.documentId, expectedUrl: page.url }), /Sidan ändrades/, 'an explicitly bound older read stays stale after another caller refreshes');
   }
   {
     // A public address that redirects into the local network or to a mail service is refused

@@ -239,7 +239,7 @@ export class RecipeRecording {
   private async observeWait(state: State, args: Record<string, unknown>): Promise<(success: boolean) => Promise<void>> {
     // Explicit successful waits may strengthen the last recorded step. Do not
     // retain values from arbitrary fields or executable predicate source.
-    if (args.predicate !== undefined) {
+    if (args.predicate !== undefined || args.isolatedPredicate !== undefined) {
       this.block(state, 'En JavaScript-kontroll kan ändra sidan och kan inte spelas in. Använd en deklarativ resultatkontroll.');
       return noop;
     }

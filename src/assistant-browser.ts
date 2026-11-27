@@ -845,17 +845,34 @@ export class AssistantBrowser {
       throw new AssistantBrowserError("failed", "navigation-changed", "Outlook öppnade inte meddelandet. Öppna det i Outlook och försök igen.");
     }
   }
-  private async waitForReady(tabId: number, account: AssistantAccount, timeoutMs = 15_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (await this.script<boolean>(tabId, loadingScript, [account.provider])) {
-      if (Date.now() >= deadline) throw new AssistantBrowserError("failed", "loading", `${account.label} laddar fortfarande. Vänta tills Inkorg eller kalendern syns i assistentfliken och försök igen; kontot har inte kontrollerats.`);
-      await delay(Math.min(400, Math.max(1, deadline - Date.now())));
-      const context = await this.call("tabs_context_mcp");
-      const current = context.tabs?.find((item: { tabId: number }) => item.tabId === tabId);
-      if (!current) throw new AssistantBrowserError("failed", "tab-closed", "Assistentfliken stängdes under laddningen. Öppna kontot på nytt.");
-      const accessError = assistantAccessError(account, current.url);
-      if (accessError) throw accessError;
+  /** Wake on departure as well as readiness so login redirects and folder changes
+   * reach the host's URL checks without evaluating the probe on another page. */
+  private async waitForMailCondition(tabId: number, account: AssistantAccount, url: string, condition: string, timeoutMs: number): Promise<boolean> {
+    const pin = this.approval ? approvalPin(this.approval) : "true";
+    const predicate = `location.href!==${JSON.stringify(url)}||(${pin})&&(${condition})`;
+    try {
+      const result = await this.call("wait_for", { tabId, isolatedPredicate: predicate, timeoutMs });
+      if (result?.ok !== true) throw new AssistantBrowserError("failed", "browser-tool", "Webbläsaren kunde inte bekräfta väntan.");
+    } catch (error) {
+      await this.sameOwnedPage(tabId, account, url);
+      // A worker deadline permits a fresh state check. Transport failures propagate.
+      if (error instanceof AssistantBrowserError && error.toolCode === "TIMEOUT" && error.message.includes("wait_for isolatedPredicate timed out")) return false;
+      throw error;
     }
+    await this.sameOwnedPage(tabId, account, url);
+    return true;
+  }
+  private async waitForReady(tabId: number, account: AssistantAccount, url: string, timeoutMs = 15_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    const loading = () => this.script<boolean>(tabId, loadingScript, [account.provider]);
+    if (!await loading()) return;
+    const condition = `!(${loadingScript.toString()})(${JSON.stringify(account.provider)})`;
+    const remaining = deadline - Date.now();
+    if (remaining > 0) {
+      if (await this.waitForMailCondition(tabId, account, url, condition, remaining)) return;
+      if (!await loading()) return;
+    }
+    throw new AssistantBrowserError("failed", "loading", `${account.label} laddar fortfarande. Vänta tills Inkorg eller kalendern syns i assistentfliken och försök igen; kontot har inte kontrollerats.`);
   }
   private async sameOwnedPage(tabId: number, account: AssistantAccount, expectedUrl: string): Promise<void> {
     const context = await this.call("tabs_context_mcp");
@@ -866,7 +883,7 @@ export class AssistantBrowser {
     if (tab.url !== expectedUrl) throw new AssistantBrowserError("failed", "navigation-changed", "Kontots sida ändrades medan appen laddade. Öppna rätt källadress igen.");
   }
   private async ensureReady(tabId: number, account: AssistantAccount, url: string): Promise<void> {
-    try { await this.waitForReady(tabId, account); return; }
+    try { await this.waitForReady(tabId, account, url); return; }
     catch (error) {
       if (!(error instanceof AssistantBrowserError) || error.code !== "loading" || this.foregroundAttempts.has(tabId)) throw error;
     }
@@ -882,7 +899,7 @@ export class AssistantBrowser {
       throw error;
     }
     await this.sameOwnedPage(tabId, account, url);
-    await this.waitForReady(tabId, account);
+    await this.waitForReady(tabId, account, url);
   }
   private async owned(tabId: number, verify = true): Promise<{ account: AssistantAccount; url: string }> {
     const account = this.tabs.get(tabId);
@@ -1324,23 +1341,26 @@ export class AssistantBrowser {
     }
   }
   private async waitForFolder(tabId: number, account: AssistantAccount, url: string): Promise<void> {
-    let deadline = Date.now() + 10_000;
-    for (;;) {
-      const snapshot = await this.script<ReturnType<typeof assistantZohoFoldersScript>>(tabId, assistantZohoFoldersScript, [], 'isolated');
-      if (snapshot.listReady) return;
-      if (snapshot.state === 'unknown-layout') throw new AssistantBrowserError('unsupported', 'folder-layout', 'Zoho är öppet men Tabai känner inte igen mappvyn. Öppna den vanliga mejlvyn; omladdning räknas inte som en lyckad kontroll.');
-      if (Date.now() >= deadline) {
-        if (this.foregroundAttempts.has(tabId)) throw new AssistantBrowserError('failed', 'folder-loading', 'Zohos mappbyte är inte färdigt. Visa arbetsfliken och vänta tills rätt mapp visas. Redan sparade bedömningar finns kvar.');
-        this.foregroundAttempts.add(tabId);
-        try { await this.call('tab_switch', { tabId, bringToFront: true }); }
-        catch (error) {
-          if (/FOCUS_DISABLED/i.test(error instanceof Error ? error.message : String(error))) throw new AssistantBrowserError('failed', 'foreground-required', 'Zoho behöver visas i Chrome för att slutföra mappbytet. Öppna den blockerade arbetsfliken och fortsätt när rätt mapp visas.');
-          throw error;
-        }
-        await this.sameOwnedPage(tabId, account, url);
-        deadline = Date.now() + 10_000;
+    const snapshot = () => this.script<ReturnType<typeof assistantZohoFoldersScript>>(tabId, assistantZohoFoldersScript, [], 'isolated');
+    // Both probes share the isolated world's remembered row identities. A
+    // selected folder with rows left over from the previous one is still busy.
+    const condition = `['ready','unknown-layout'].includes((${assistantZohoFoldersScript.toString()})().state)`;
+    const ready = async () => {
+      const state = await snapshot();
+      if (state.state === 'unknown-layout') throw new AssistantBrowserError('unsupported', 'folder-layout', 'Zoho är öppet men Tabai känner inte igen mappvyn. Öppna den vanliga mejlvyn; omladdning räknas inte som en lyckad kontroll.');
+      return state.listReady;
+    };
+    while (!await ready()) {
+      const matched = await this.waitForMailCondition(tabId, account, url, condition, 10_000);
+      if (await ready()) return;
+      if (matched) throw new AssistantBrowserError('failed', 'folder-loading', 'Mappvyn ändrades under läsningen. Läs den igen.');
+      if (this.foregroundAttempts.has(tabId)) throw new AssistantBrowserError('failed', 'folder-loading', 'Zohos mappbyte är inte färdigt. Visa arbetsfliken och vänta tills rätt mapp visas. Redan sparade bedömningar finns kvar.');
+      this.foregroundAttempts.add(tabId);
+      try { await this.call('tab_switch', { tabId, bringToFront: true }); }
+      catch (error) {
+        if (/FOCUS_DISABLED/i.test(error instanceof Error ? error.message : String(error))) throw new AssistantBrowserError('failed', 'foreground-required', 'Zoho behöver visas i Chrome för att slutföra mappbytet. Öppna den blockerade arbetsfliken och fortsätt när rätt mapp visas.');
+        throw error;
       }
-      await delay(200);
       await this.sameOwnedPage(tabId, account, url);
     }
   }

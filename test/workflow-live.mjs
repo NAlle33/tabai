@@ -37,6 +37,7 @@ const fixture = http.createServer((req, res) => {
     return;
   }
   res.end(`<!doctype html><title>Workflow fields</title>
+    <label>Name <input id="name"></label>
     <label>Workflow field <input id="value" value="original"></label>
     <label>Workflow literal <textarea id="literal">original</textarea></label>
     <label>Workflow number <input id="number" type="number" value="1"></label>
@@ -159,6 +160,26 @@ try {
     await navigate();
     await ok(A, "tab_switch", { tabId: A.keeper });
   }
+
+  await test("the catalog form example fills and verifies the named field", async () => {
+    const { tools } = await A.client.listTools();
+    const description = tools.find(tool => tool.name === "browser_batch").description;
+    const example = JSON.parse(description.split("\n").at(-1));
+    for (const step of example.actions) step.args.tabId = tabId;
+    example.actions[0].args.url = origin;
+    const result = await call(A, "browser_batch", example);
+    assert.equal(result.isError, false, result.text);
+    assert.equal(result.structuredContent.completedSteps, 2);
+    assert.equal(await evaluate("document.querySelector('#name').value"), "Kim");
+  });
+
+  await test("isolated waits share script state only with the isolated document", async () => {
+    await navigate();
+    await ok(A, "javascript_tool", { tabId, world: "isolated", text: "globalThis.waitWorld='isolated'" });
+    await evaluate("globalThis.waitWorld='main'");
+    await ok(A, "wait_for", { tabId, isolatedPredicate: "globalThis.waitWorld==='isolated'", timeoutMs: 2000 });
+    assert.match((await call(A, "wait_for", { tabId, isolatedPredicate: "globalThis.waitWorld==='main'", timeoutMs: 450 })).text, /timed out/);
+  });
 
   await test("resolved input, select and click survive a concurrent ref read without tab activation", async () => {
     await prepare();

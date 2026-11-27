@@ -552,6 +552,8 @@ try {
   chatState.record("web_open", { url: "https://shop.example/" }, JSON.stringify({ tabId: 503, url: "https://shop.example/", elements: '[ref_123456789012345678901] textbox "Namn"\n[ref_123456789012345678902] button "Köp nu"' }));
   for (const name of ["web_open", ...needsTab]) assert.deepEqual(byName(chatState.constrain(chatCatalog), name).inputSchema.properties.tabId.enum, [503], `${name} names only the host's tab`);
   for (const name of refTools) assert.deepEqual(byName(chatState.constrain(chatCatalog), name).inputSchema.properties.ref.enum, ["ref_123456789012345678901", "ref_123456789012345678902"], `${name} names only listed refs`);
+  chatState.record("web_read", { tabId: 504, includeElements: false }, JSON.stringify({ tabId: 504, url: "https://shop.example/", text: "Artikel" }));
+  assert(refTools.every(name => !byName(chatState.constrain(chatCatalog), name)), "text-only reads discard controls from the previous view");
   // chat_compare: a row's address is one the turn opened or read, never one the model writes itself.
   const compareUrls = () => byName(chatState.constrain(chatCatalog), "chat_compare").inputSchema.properties.rows.items.properties.url.enum;
   assert.deepEqual(compareUrls(), ["https://shop.example/"], "the opened page is the only address a row can name");

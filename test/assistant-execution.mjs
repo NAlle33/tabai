@@ -752,7 +752,7 @@ try {
     let index = 0, view = 'list', readableRows = true, folderReady = true, folderChecks = 0, loseReady = false;
     const currentUrl = () => folders[index].url + (view === 'detail' ? '/p/12345678' : '');
     browser.owned = async () => ({ account: zoho, url: currentUrl() });
-    browser.call = async name => name === 'tabs_context_mcp' ? { tabs: [{ tabId: 1, url: folders[index].url }] } : { elements: '' };
+    browser.call = async name => name === 'tabs_context_mcp' ? { tabs: [{ tabId: 1, url: folders[index].url }] } : name === 'wait_for' ? { ok: true } : { elements: '' };
     browser.script = async (_tabId, fn) => {
       if (fn.name === 'assistantZohoFoldersScript') {
         if (!folderReady && ++folderChecks >= 2) folderReady = true;
@@ -908,13 +908,38 @@ try {
   {
     const browser = new AssistantBrowser(dir, dir);
     const outlook = { ...account, provider: "outlook", url: "https://outlook.live.com/mail/0/" };
-    let loading = 2;
-    browser.call = async () => ({ tabs: [{ tabId: 1, url: outlook.url }] });
-    browser.script = async (_tabId, fn) => fn.name === "loadingScript" ? loading-- > 0 : [outlook.email];
-    await browser.waitForReady(1, outlook, 2000);
-    assert.equal(loading, -1, "known app loader is polled until the app is ready");
-    browser.script = async () => true;
-    await assert.rejects(() => browser.waitForReady(1, outlook, 0), error => error instanceof AssistantBrowserError && error.status === "failed" && error.code === "loading");
+    browser.tabs.set(1, outlook);
+    let probes = 0;
+    const waits = [];
+    let currentUrl = outlook.url;
+    browser.call = async (name, args) => {
+      if (name === 'tabs_context_mcp') return { tabs: [{ tabId: 1, url: currentUrl }] };
+      assert.equal(name, 'wait_for');
+      waits.push(args);
+      return { ok: true };
+    };
+    browser.script = async () => { probes++; return true; };
+    await browser.waitForReady(1, outlook, outlook.url, 2000);
+    assert.equal(probes, 1);
+    assert.equal(waits.length, 1, "one browser wait handles a delayed mailbox");
+    assert.match(waits[0].isolatedPredicate, /loadingScreen/);
+    currentUrl = 'https://login.live.com/';
+    await assert.rejects(() => browser.waitForReady(1, outlook, outlook.url), error => error.code === 'login-required');
+    currentUrl = outlook.url;
+    await assert.rejects(() => browser.waitForReady(1, outlook, outlook.url, 0), error => error instanceof AssistantBrowserError && error.status === "failed" && error.code === "loading");
+    const deadline = new AssistantBrowserError("failed", "browser-tool", "TIMEOUT: wait_for isolatedPredicate timed out after 1000ms", "TIMEOUT");
+    browser.call = async name => {
+      if (name === 'tabs_context_mcp') return { tabs: [{ tabId: 1, url: outlook.url }] };
+      assert.equal(name, 'wait_for');
+      throw deadline;
+    };
+    let loading = true;
+    browser.script = async () => { const previous = loading; loading = false; return previous; };
+    await browser.ensureReady(1, outlook, outlook.url);
+    let folderReady = false;
+    browser.script = async () => { const previous = folderReady; folderReady = true; return { listReady: previous }; };
+    await browser.waitForFolder(1, outlook, outlook.url);
+    assert.equal(browser.foregroundAttempts.size, 0, "a wait deadline does not activate a mailbox or folder that has become ready");
     browser.read = async () => { throw new AssistantBrowserError("failed", "loading", "Appen laddar fortfarande"); };
     browser.call = async name => name === "tabs_context_mcp" ? { tabs: [] } : name === "tabs_create_mcp" ? { tabId: 1 } : {};
     const opened = await browser.open(outlook);

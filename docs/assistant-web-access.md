@@ -82,6 +82,19 @@ and Claude Code's built-in tools stay disabled. The lists per level are owned by
 **Search.** Search uses DuckDuckGo's HTML page. When it returns no results, Bing
 is used instead, with the same address filters, and the activity names the engine.
 
+**Reading long pages.** `web_open` and `web_read` return up to 12,000 UTF-16 units
+of readable text. The first read includes interactive controls by default. Set
+`includeElements: false` for text-only research. To continue, pass `nextOffset`
+as `offset` with the same `tabId`. Continuations skip the control scan unless
+`includeElements: true` is requested. `totalChars` gives the current text length.
+If the next offset exceeds the guided tool's 2,000,000-unit limit, the response
+sets `truncated: true`.
+
+Each continuation checks the last read's Chrome document and exact address.
+For interleaved reads of one tab, pass the particular read's `documentId` and
+its `url` as `expectedUrl`. A navigation or same-address reload requires a new
+read from offset zero. Changes to the text within a document can shift offsets.
+
 **Isolated checks.** The host reads elements, form choices, amounts and search
 results in an isolated script world (`javascript_tool` with `world: "isolated"`),
 so a page cannot override the DOM functions those checks use. If the isolated

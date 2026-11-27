@@ -235,7 +235,7 @@ export class AssistantLocalState {
       if ((name === "web_open" || name === "web_read") && typeof value.text === "string") this.pageRead = true;
       const listed = typeof value.elements === "string" ? value.elements : typeof value.matches === "string" ? value.matches : undefined;
       if (listed !== undefined) this.webRefs = [...new Set([...listed.matchAll(/\[(ref_\d+)\]/g)].map(match => match[1]))].slice(0, 200);
-      else if (name === "web_click" || name === "web_open" || name === "web_search") this.webRefs = [];
+      else if (name === "web_click" || name === "web_open" || name === "web_read" || name === "web_search") this.webRefs = [];
       return;
     }
     if (name === "browser_open" && tabId !== undefined) this.tabs.add(tabId);

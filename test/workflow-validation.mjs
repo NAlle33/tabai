@@ -22,6 +22,7 @@ for (const inputs of [{}, { query: 2 }, { query: "x", count: "4" }, { query: "x"
   assert.throws(() => bindParameters(template, definitions, inputs));
 for (const action of [
   { tool: "javascript_tool", args: { text: "window.{{query}}()" } },
+  { tool: "wait_for", args: { isolatedPredicate: { $param: "query" } } },
   { tool: "wait_for", args: { predicate: "window.x === '{{query}}'" } },
   { tool: "computer", expect: { predicate: "window.{{query}}" } },
   { tool: "computer", args: { expect: { predicate: "window.{{query}}" } } },

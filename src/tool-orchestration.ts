@@ -6,6 +6,7 @@
 // the batch semantics are unit-testable without a broker (dist/tool-orchestration.mjs).
 
 import { randomUUID } from "node:crypto";
+import { checkedPageTextChunk, pageTextRequest } from '../shared/page-text';
 import { realpathSync, statSync, type BigIntStats } from "node:fs";
 import { dirname, isAbsolute, relative, sep } from "node:path";
 import type { ZodType } from "zod";
@@ -221,7 +222,8 @@ export async function runWorkflow(actions: Action[], deps: RunDeps): Promise<Wor
           throw new Error("expect requires a tabId on the action");
         }
       }
-      return { action, args: parsed, wait };
+      const page = action.tool === 'get_page_text' ? pageTextRequest(parsed) : undefined;
+      return { action, args: parsed, wait, page };
     });
     index = 0;
     const pointer = prepared.some(({ action, args }) => action.tool === "computer" && args.pointerMode === "browser");
@@ -268,7 +270,8 @@ export async function runWorkflow(actions: Action[], deps: RunDeps): Promise<Wor
       await deps.beforeDispatch?.(index);
       checkCancellation();
       actionState = "dispatched";
-      const result = await deps.call(action.tool, args, stepTimeout(action.tool, args));
+      const response = await deps.call(action.tool, args, stepTimeout(action.tool, args));
+      const result = preparedAction.page ? checkedPageTextChunk(response, preparedAction.page) : response;
       assertResult(action.tool, result);
       actionState = "completed";
       checkCancellation();

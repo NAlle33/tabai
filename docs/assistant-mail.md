@@ -74,6 +74,7 @@ The worker opens each discovered folder through its native control or observed
 address. Unreadable or unvisited folders are named in partial coverage. The same
 30-thread limit and saved thread reviews apply across the account's folders;
 continuation retains assessments and discovers the folders again.
+If the mailbox is loading, the assistant asks the extension to watch for readiness within one deadline. A change of address returns control to the account checks.
 At a folder change, Tabai waits for the previous native list to be replaced and
 Zoho's loading marker to clear. A changed folder label or address alone cannot
 count the destination as read. A list that remains ambiguous stays incomplete.

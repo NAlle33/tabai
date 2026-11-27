@@ -2,6 +2,7 @@ import { type McpServer, type ToolCallback } from "@modelcontextprotocol/sdk/ser
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod";
 import { toolInputObject, uuidSchema } from "../shared/stable-schemas";
+import { checkedPageTextChunk, PAGE_TEXT_CHUNK, pageTextRequest } from '../shared/page-text';
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -227,12 +228,20 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
     {
       title: "Read page text",
       description:
-        "Extract the readable text content of a page (article/main/body), as plain text. Use for reading content, not interacting.",
+        "Read article/main/body text. With only tabId, returns {text} capped at 100000 characters plus a truncation marker. Pass limit or offset:0 for a bounded chunk with offset, totalChars, nextOffset (when more remains), title, url and documentId. Continue with nextOffset, documentId and the returned url as expectedUrl. A changed main document or address requires a fresh read from zero.",
       inputSchema: {
         tabId: z.number().describe("Target tab ID (must be in the MCP group)"),
+        offset: z.number().int().nonnegative().optional().describe('Start position in UTF-16 units'),
+        limit: z.number().int().min(1).max(PAGE_TEXT_CHUNK).optional().describe('Maximum UTF-16 units per chunk (default 12000)'),
+        documentId: z.string().min(1).optional().describe('Main document from the previous chunk, required for offset > 0'),
+        expectedUrl: z.string().min(1).optional().describe('Exact url from the previous chunk, required for offset > 0'),
       },
     },
-    async (args) => asText(await bridge.call("get_page_text", args)),
+    async args => {
+      const page = pageTextRequest(args);
+      const result = await bridge.call('get_page_text', args);
+      return asText(page ? checkedPageTextChunk(result, page) : result);
+    },
   );
 
   registerTool(
@@ -495,7 +504,7 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
     {
       title: "Wait for a condition",
       description:
-        "Block until a condition holds, then return. Provide exactly one of: selector (CSS present), text (appears in page text), predicate (JS expression truthy, MAIN world), networkIdle (no fetch/XHR in flight ~500ms — errors with 'network capture not active' on an http(s) page that loaded before the extension; a non-http document such as about:blank counts as idle). Follows document changes in the target tab within one timeout; network-idle timing restarts for each document. A predicate is judged SYNCHRONOUSLY: a returned promise is an object, so it counts as truthy — compare a resolved value instead. Predicates run through the debugger tier (works under a strict Content-Security-Policy; close DevTools on that tab); one that cannot parse or that the page refuses to evaluate fails immediately, while a missing global or element keeps polling and is reported with the timeout. Selector state supports attached/visible/hidden/detached; stableForMs requires truth across sampled polls and resets on false/errors/document changes. Timeouts include bounded poll/timing/document diagnostics without field values or predicate source. Use before reading/acting on content that loads asynchronously.",
+        "Block until a condition holds, then return. Provide exactly one of: selector (CSS present), text (appears in page text), predicate (JS expression truthy, MAIN world), isolatedPredicate (same check in the isolated world used by javascript_tool), networkIdle (no fetch/XHR in flight ~500ms — errors with 'network capture not active' on an http(s) page that loaded before the extension; a non-http document such as about:blank counts as idle). Follows document changes in the target tab within one timeout; network-idle timing restarts for each document. A predicate is judged SYNCHRONOUSLY: a returned promise is an object, so it counts as truthy — compare a resolved value instead. Predicates run through the debugger tier (works under a strict Content-Security-Policy; close DevTools on that tab); one that cannot parse or that the page refuses to evaluate fails immediately, while a missing global or element keeps polling and is reported with the timeout. Selector state supports attached/visible/hidden/detached; stableForMs requires truth across sampled polls and resets on false/errors/document changes. Timeouts include bounded poll/timing/document diagnostics without field values or predicate source. Use before reading/acting on content that loads asynchronously.",
       inputSchema: {
         state: z.enum(["attached", "visible", "hidden", "detached"]).optional().describe("Selector state; default attached. hidden also accepts absence"),
         stableForMs: z.number().int().min(0).max(WAIT_TIMEOUT_MAX_MS).optional().describe("Condition must remain true across sampled observations for this duration; resets on document changes"),
@@ -505,6 +514,7 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
         frameId: z.number().int().nonnegative().optional().describe("Frame for selector/text/fieldValue only"),
         selector: z.string().optional().describe("CSS selector to wait for"),
         text: z.string().optional().describe("Text to wait for in the page"),
+        isolatedPredicate: z.string().min(1).optional().describe("Synchronous predicate in the isolated world of the main frame"),
         predicate: z
           .string()
           .optional()
@@ -545,7 +555,9 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
     "browser_batch",
     {
       title: "Run a batch of tool calls",
-      description: "Run 1-50 extension actions in order. Each {tool,args,target?,expect?} is statically validated before any action. target uniquely resolves a CSS selector or exact role/name for form_input/select_option/computer pointer actions, bound to its document. expect observes exactly one selector/text/predicate/url/fieldValue after the action, without replay. A computer step with pointerMode browser requires the extension's trusted pointer support before any action runs. Values are passed literally, as in a direct call: {{name}} text and {$param} objects are not bound here; only saved recipes bind parameters. Stops on failure/cancellation. Text contains legacy step results; structuredContent contains aggregate status, runId, timings and failedStep (1-based). Images are summarized, PDF/GIF saved. captureOnError optionally saves a failure PNG to local run history.",
+      description: "Run 1-50 extension actions in order. Each {tool,args,target?,expect?} is statically validated before any action. target uniquely resolves a CSS selector or exact role/name for form_input/select_option/computer pointer actions, bound to its document. expect observes exactly one selector/text/predicate/url/fieldValue after the action, without replay. A computer step with pointerMode browser requires the extension's trusted pointer support before any action runs. Values are passed literally, as in a direct call: {{name}} text and {$param} objects are not bound here; only saved recipes bind parameters. Stops on failure/cancellation. Text contains legacy step results; structuredContent contains aggregate status, runId, timings and failedStep (1-based). Images are summarized, PDF/GIF saved. captureOnError optionally saves a failure PNG to local run history." +
+        '\nFor a known form, replace the example URL, tab ID, selector and value. This batch waits for the field to appear, fills it and checks the value in one call.\n' +
+        '{"actions":[{"tool":"navigate","args":{"tabId":123,"url":"https://example.com/form","waitUntil":"load"},"expect":{"selector":"#name","state":"visible"}},{"tool":"form_input","args":{"tabId":123,"value":"Kim"},"target":{"selector":"#name"},"expect":{"fieldValue":{"selector":"#name","value":"Kim"}}}]}',
       inputSchema: {
         actions: z.array(actionSchema).min(1).max(BATCH_MAX_STEPS),
         captureOnError: z.boolean().optional(),

@@ -271,10 +271,13 @@ const ax = await call("get_accessibility_tree", { tabId, maxNodes: 50 });
 check("a11y tree non-empty", !ax.isError && /"nodes":\s*[1-9]/.test(ax.text) && /"role"/.test(ax.text), ax.text.slice(0, 80));
 
 // tab_reload: reloads + the URL persists.
+const beforeReload = JSON.parse((await call('get_page_text', { tabId, limit: 1 })).text);
 const trl = await call("tab_reload", { tabId });
 check("tab_reload ok", !trl.isError, trl.text.slice(0, 60));
 const urlAfter = await call("javascript_tool", { tabId, text: `location.host` });
 check("tab_reload URL persists", urlAfter.text.trim() === new URL(fixtureUrl).host, urlAfter.text.slice(0, 60));
+const staleChunk = await call('get_page_text', { tabId, offset: beforeReload.nextOffset, documentId: beforeReload.documentId, expectedUrl: beforeReload.url });
+check('get_page_text rejects a continuation after a same-URL reload', staleChunk.isError && /document or address changed/.test(staleChunk.text), staleChunk.text.slice(0, 100));
 
 // tab_duplicate: the copy joins the caller's group (read_page on it succeeds).
 const dup = await call("tab_duplicate", { tabId });
@@ -286,6 +289,10 @@ if (dupId) {
   // would race a not-yet-scriptable document ("cannot access contents").
   const ctxDup = await call("tabs_context_mcp", {});
   check("duplicated tab is in the caller's group", !ctxDup.isError && JSON.parse(ctxDup.text).tabs.some(tab => tab.tabId === dupId), ctxDup.text.slice(0, 120));
+  const copyText = JSON.parse((await call('get_page_text', { tabId, limit: 1 })).text);
+  await call('wait_for', { tabId: dupId, url: copyText.url, timeoutMs: 10000 });
+  const wrongTab = await call('get_page_text', { tabId: dupId, offset: 1, documentId: copyText.documentId, expectedUrl: copyText.url });
+  check('get_page_text rejects a continuation on a different owned tab at the same URL', wrongTab.isError && /document or address changed/.test(wrongTab.text), wrongTab.text.slice(0, 100));
   await call("tabs_close_mcp", { tabId: dupId });
 } else missing("duplicated tab group check", "tab_duplicate returned no tab");
 
@@ -554,7 +561,21 @@ check("find omits a control under aria-hidden", !/decoy/i.test(decoyMatches), de
 await call("javascript_tool", { tabId, text: `(()=>{for(const t of ['ccart-one','ccart-two']){const a=document.createElement('article');a.id=t;a.textContent=t;document.body.appendChild(a)}return 'ok'})()` });
 const gpt = await call("get_page_text", { tabId });
 check("get_page_text with two <article>s returns both", gpt.text.includes("ccart-one") && gpt.text.includes("ccart-two"), gpt.text.slice(-160).replace(/\s+/g, " "));
-await call("javascript_tool", { tabId, text: `document.getElementById('ccart-one').remove();document.getElementById('ccart-two').remove();'cleaned'` });
+await call('javascript_tool', { tabId, text: `document.getElementById('ccart-one').remove(); document.getElementById('ccart-two').textContent='x'.repeat(100000)+'slut'; window.__ccPageTextTitle=document.title;document.title='T'.repeat(350); 'ready'` });
+const legacyText = JSON.parse((await call('get_page_text', { tabId })).text);
+check('get_page_text with only tabId retains its original fields, cap and marker', Object.keys(legacyText).join() === 'text' && legacyText.text === 'x'.repeat(100000) + '\n…(truncated)');
+const firstText = JSON.parse((await call('get_page_text', { tabId, limit: 3 })).text);
+check('get_page_text returns the current document title bounded to 300 characters', firstText.title === 'T'.repeat(300));
+check('get_page_text returns a bounded first chunk and the true total length', firstText.text === 'xxx' && firstText.nextOffset === 3 && firstText.totalChars === 100004 && Boolean(firstText.documentId));
+const binding = { tabId, documentId: firstText.documentId, expectedUrl: firstText.url };
+const tailText = JSON.parse((await call('get_page_text', { ...binding, offset: 100000, limit: 4 })).text);
+check('get_page_text can read the exact final chunk beyond the legacy cap', tailText.text === 'slut' && tailText.nextOffset === undefined && tailText.offset === 100000);
+const emptyText = JSON.parse((await call('get_page_text', { ...binding, offset: 100004 })).text);
+check('get_page_text at the end returns an empty final chunk', emptyText.text === '' && emptyText.nextOffset === undefined);
+await call('javascript_tool', { tabId, text: `history.replaceState(null,'',location.pathname+'?ccpaged'); 'moved'` });
+const movedText = await call('get_page_text', { ...binding, offset: firstText.nextOffset });
+check('get_page_text rejects a changed URL within the same document', movedText.isError && /document or address changed/.test(movedText.text), movedText.text.slice(0, 100));
+await call('javascript_tool', { tabId, text: `history.replaceState(null,'',${JSON.stringify(firstText.url)});document.title=window.__ccPageTextTitle;delete window.__ccPageTextTitle;document.getElementById('ccart-two').remove();'cleaned'` });
 // wait_for networkIdle: a missing counter on an http(s) page is "not active", not idle.
 await call("javascript_tool", { tabId, text: `delete window.__ccmcpInflight; 'deleted'` });
 const wnNo = await call("wait_for", { tabId, networkIdle: true, timeoutMs: 3000 });

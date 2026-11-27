@@ -1139,8 +1139,8 @@ export class AssistantExecutor {
     if (execution.profileValues?.length && (tool === 'web_search' || tool === 'web_open') && assistantContainsProfileValue(tool === 'web_search' ? args.query : args.url, execution.profileValues))
       throw new Error('Mina uppgifter läggs aldrig i sökningar eller adresser. Fyll bara i dem i formuläret som användaren bett om, med web_fill.');
     if (tool === 'web_search') { await status(`Söker på webben: ${args.query}`.slice(0, 500)); return web.search(args.query); }
-    if (tool === 'web_open') { await status(`Öppnar ${args.url}`.slice(0, 500)); return this.pageRead(execution, await web.open(args.url, args.tabId), args.url); }
-    if (tool === 'web_read') return this.pageRead(execution, await web.read(args.tabId, args.offset));
+    if (tool === 'web_open') { await status(`Öppnar ${args.url}`.slice(0, 500)); return this.pageRead(execution, await web.open(args.url, args.tabId, args.includeElements), args.url); }
+    if (tool === 'web_read') return this.pageRead(execution, await web.read(args.tabId, args.offset, args));
     if (tool === 'web_find') { const found = await web.find(args.tabId, args.query); if (chat) (execution.comparePages ??= new AssistantComparePages()).found(found); return found; }
     if (tool === 'web_scroll') return web.scroll(args.tabId, args.direction);
     if (tool === 'web_fill') return web.fill(args.tabId, args.ref, args.value);

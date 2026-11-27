@@ -1,4 +1,5 @@
 import { executeScript } from "./diagnostics";
+import { checkedPageTextChunk, pageTextRequest, type PageTextRequest } from '../../shared/page-text';
 import { browserPointer } from "./browser-pointer";
 import { assertTabInGroup, sessionOf } from "./tab-group-helpers";
 import { axTreeInPage, evalInPage, extractPageText, pageQuery, readConsoleInPage, readNetworkInPage, storageInPage } from "./injected-page-scripts";
@@ -55,13 +56,20 @@ export async function toolReadNetwork(args: {
 }
 
 
-export async function toolGetPageText(args: { tabId: number }) {
-  await assertTabInGroup(sessionOf(args), args.tabId);
+export async function toolGetPageText(args: { tabId: number } & Partial<PageTextRequest>) {
+  const sessionId = sessionOf(args);
+  await assertTabInGroup(sessionId, args.tabId);
+  const page = pageTextRequest(args);
   const [res] = await executeScript({
     target: { tabId: args.tabId },
     func: extractPageText,
+    args: [page ?? null],
   });
-  return { text: (res?.result as string) ?? "" };
+  if (!page) return { text: typeof res?.result === 'string' ? res.result : '' };
+  await assertTabInGroup(sessionId, args.tabId);
+  // Target the current main frame, even if the requested document still exists in the back/forward cache.
+  if (res?.frameId !== 0 || !res.result || typeof res.result !== 'object') throw new Error('Page document or address changed. Read from offset 0 again.');
+  return checkedPageTextChunk({ ...res.result, documentId: res.documentId }, page);
 }
 
 
@@ -272,6 +280,7 @@ export async function toolWaitFor(args: {
   selector?: string;
   text?: string;
   predicate?: string;
+  isolatedPredicate?: string;
   networkIdle?: boolean;
   url?: string;
   fieldValue?: { selector: string; value: string | number | boolean };
@@ -283,10 +292,10 @@ export async function toolWaitFor(args: {
 }) {
   const sessionId = sessionOf(args);
   await assertTabInGroup(sessionId, args.tabId);
-  const criteria = ["selector", "text", "predicate", "networkIdle", "url", "fieldValue"] as const;
+  const criteria = ["selector", "text", "predicate", "isolatedPredicate", "networkIdle", "url", "fieldValue"] as const;
   const selected = criteria.filter(key => args[key] !== undefined);
   if (selected.length !== 1) {
-    throw new Error("wait_for needs exactly one of: selector, text, predicate, networkIdle, url, fieldValue");
+    throw new Error("wait_for needs exactly one of: selector, text, predicate, isolatedPredicate, networkIdle, url, fieldValue");
   }
   const criterion = selected[0];
   const kind = criterion === "networkIdle" ? "network_idle" : criterion === "fieldValue" ? "field_value" : criterion;
@@ -313,7 +322,7 @@ export async function toolWaitFor(args: {
   if (args.stableForMs !== undefined && (!Number.isInteger(args.stableForMs) || args.stableForMs < 0 || args.stableForMs > WAIT_TIMEOUT_MAX_MS)) {
     throw new Error("wait_for stableForMs must be an integer from 0 to 270000");
   }
-  const value = args.fieldValue ?? args.url ?? args.selector ?? args.text ?? args.predicate ?? "";
+  const value = args.fieldValue ?? args.url ?? args.selector ?? args.text ?? args.predicate ?? args.isolatedPredicate ?? "";
   const timeoutMs = Number.isFinite(args.timeoutMs)
     ? Math.min(WAIT_TIMEOUT_MAX_MS, Math.max(1, args.timeoutMs!)) : 15_000;
   return waitInTab(sessionId, args.tabId, kind, value, timeoutMs, args.idleMs ?? 500, args.frameId,
