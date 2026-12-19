@@ -28,6 +28,14 @@ export const assistantFileSchema = z.object({
   pageSelection: z.literal(true).optional(),
 }).strict();
 export type AssistantFile = z.infer<typeof assistantFileSchema>;
+export const ASSISTANT_LIBRARY_SIZE = 100;
+export const ASSISTANT_DOCUMENT_CHARS = 6000;
+/** The library is panel-only. Its text travels only in the response to a specific read. */
+export const assistantDocumentSchema = z.object({
+  id: uuidSchema, offset: z.number().int().nonnegative().max(ASSISTANT_FILE_TEXT),
+  text: z.string().max(ASSISTANT_DOCUMENT_CHARS), total: z.number().int().nonnegative().max(ASSISTANT_FILE_TEXT),
+}).strict();
+export type AssistantDocument = z.infer<typeof assistantDocumentSchema>;
 /** One piece of an approval card's image, as the panel fetches it outside the polled view. */
 export const assistantApprovalImageSchema = z.object({
   fileId: uuidSchema, mimeType: z.enum(['image/jpeg', 'image/png']),

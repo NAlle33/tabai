@@ -19,12 +19,17 @@ export const assistantWatchTargetSchema = z.union([
   z.object({ url: z.string().url().max(2000) }).strict(),
   z.object({ query: z.string().trim().min(1).max(300) }).strict(),
 ]);
-/** Daily at a local time, or every few hours. */
+const watchTime = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
+/** One or more local times on the chosen weekdays, or every few hours. */
 export const assistantWatchCadenceSchema = z.union([
-  z.object({ time: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/) }).strict(),
+  z.object({ time: watchTime, additionalTimes: z.array(watchTime).max(23).optional(), days: z.array(z.number().int().min(1).max(7)).max(7).optional() }).strict(),
   z.object({ hours: z.union([z.literal(1), z.literal(3), z.literal(6), z.literal(12)]) }).strict(),
 ]);
 export type AssistantWatchCadence = z.infer<typeof assistantWatchCadenceSchema>;
+export type AssistantWatchTimes = Extract<AssistantWatchCadence, { time: string }>;
+export const assistantWatchTimes = (cadence: AssistantWatchTimes) => [...new Set([cadence.time, ...cadence.additionalTimes ?? []])].sort();
+export const assistantWatchQuietSchema = z.object({ from: watchTime, to: watchTime }).strict().refine(value => value.from !== value.to, 'Välj olika start- och sluttider.');
+export type AssistantWatchQuiet = z.infer<typeof assistantWatchQuietSchema>;
 const watchFields = {
   title: z.string().trim().min(1).max(120), target: assistantWatchTargetSchema,
   /** What counts as an event, in the user's words. */
@@ -41,8 +46,27 @@ export type AssistantWatchFailure = z.infer<typeof assistantWatchFailureSchema>;
 /** A number a watch reads on its page, such as 48 öre/kWh; the model reports it, it is never required. */
 export const assistantWatchValueSchema = z.object({ amount: z.number().finite(), unit: z.string().trim().min(1).max(30) }).strict();
 export type AssistantWatchValue = z.infer<typeof assistantWatchValueSchema>;
-export const assistantWatchResultSchema = z.object({ changed: z.boolean(), summary: z.string().max(2000), at: dateTimeSchema, status: z.enum(['ok', 'failed']), failure: assistantWatchFailureSchema.optional(), value: assistantWatchValueSchema.optional() }).strict();
+const watchObservation = z.string().trim().min(1).max(240);
+/** A selection is untrusted evidence. Only a panel gesture can create it, never a model proposal. */
+export const assistantWatchSelectionSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('price'), text: watchObservation, initial: assistantWatchValueSchema }).strict(),
+  z.object({ kind: z.literal('stock'), text: watchObservation, inStock: z.boolean() }).strict(),
+  z.object({ kind: z.literal('text'), text: watchObservation }).strict(),
+  z.object({ kind: z.literal('threshold'), text: watchObservation, initial: assistantWatchValueSchema, direction: z.enum(['above', 'below']), threshold: z.number().finite() }).strict(),
+]);
+export type AssistantWatchSelection = z.infer<typeof assistantWatchSelectionSchema>;
+export const assistantWatchResultSchema = z.object({
+  changed: z.boolean(), summary: z.string().max(2000), at: dateTimeSchema, status: z.enum(['ok', 'failed']),
+  failure: assistantWatchFailureSchema.optional(), value: assistantWatchValueSchema.optional(),
+  observed: watchObservation.optional(), inStock: z.boolean().optional(),
+}).strict();
 export type AssistantWatchResult = z.infer<typeof assistantWatchResultSchema>;
+/** The last trial is kept only in the running controller. It never enters the scheduler or the history. */
+export const assistantWatchTrialSchema = z.object({
+  id: uuidSchema, title: watchFields.title, target: assistantWatchTargetSchema, condition: watchFields.condition,
+  model: z.string().max(200), startedAt: dateTimeSchema, selection: assistantWatchSelectionSchema.optional(), result: assistantWatchResultSchema.optional(),
+}).strict();
+export type AssistantWatchTrial = z.infer<typeof assistantWatchTrialSchema>;
 /** The results a watch keeps, newest last, each with a summary of at most 300 characters. */
 export const ASSISTANT_WATCH_HISTORY_LIMIT = 10;
 export const ASSISTANT_WATCH_HISTORY_SUMMARY = 300;
@@ -52,6 +76,7 @@ export type AssistantWatchHistoryEntry = z.infer<typeof assistantWatchHistoryEnt
 export const ASSISTANT_WATCH_FAILURE_LIMIT = 3;
 export const assistantWatchSchema = z.object({
   id: uuidSchema, ...watchFields, enabled: z.boolean(), createdAt: dateTimeSchema,
+  selection: assistantWatchSelectionSchema.optional(), scheduleChangedAt: dateTimeSchema.optional(),
   createdFrom: uuidSchema.optional(), lastRunAt: dateTimeSchema.optional(), lastResult: assistantWatchResultSchema.optional(),
   /** The latest results, oldest first; absent in files from before the history (lastResult stays for them). */
   history: z.array(assistantWatchHistoryEntrySchema).max(ASSISTANT_WATCH_HISTORY_LIMIT).optional(),
@@ -89,13 +114,13 @@ export function assistantWatchTrend(history: AssistantWatchHistoryEntry[], count
 }
 /** The controller starts at most one watch per check, every five minutes: twelve runs an hour. */
 export const ASSISTANT_WATCH_RUNS_PER_HOUR = 12;
-export const assistantWatchRunsPerDay = (cadence: AssistantWatchCadence): number => 'hours' in cadence ? 24 / cadence.hours : 1;
+export const assistantWatchRunsPerDay = (cadence: AssistantWatchCadence): number => 'hours' in cadence ? 24 / cadence.hours : assistantWatchTimes(cadence).length * assistantRoutineDays(cadence).length / 7;
 /** Whether these schedules together need more runs an hour than the controller starts. */
 export const assistantWatchOverCapacity = (runsPerDay: number[]) => runsPerDay.reduce((total, runs) => total + runs, 0) > ASSISTANT_WATCH_RUNS_PER_HOUR * 24;
 export const ASSISTANT_WATCH_CAPACITY_WARNING = `Dina aktiva bevakningar behöver fler än ${ASSISTANT_WATCH_RUNS_PER_HOUR} körningar i timmen. Tabai startar högst en bevakning var femte minut, så en del körningar sker senare än schemat. Pausa en bevakning eller välj ett glesare schema.`;
 /** The panel's projection: schedule and run state are derived by the host, never stored. */
 export const assistantWatchViewSchema = assistantWatchSchema.extend({
-  running: z.boolean(), runsPerDay: z.number().int().min(1).max(24),
+  running: z.boolean(), runsPerDay: z.number().positive().max(24),
   nextRunAt: dateTimeSchema.optional(), paused: z.string().max(300).optional(),
 }).strict();
 export type AssistantWatchView = z.infer<typeof assistantWatchViewSchema>;
@@ -145,6 +170,15 @@ export function assistantRoutineScheduleText(schedule: AssistantRoutineSchedule)
 }
 /** The weekdays a schedule runs on, sorted and without repeats; every day when none are chosen. */
 export const assistantRoutineDays = (schedule: AssistantRoutineSchedule): number[] => schedule.days?.length ? [...new Set(schedule.days)].sort((a, b) => a - b) : [1, 2, 3, 4, 5, 6, 7];
+export function assistantWatchWhen(cadence: AssistantWatchCadence): string {
+  if ('hours' in cadence) return cadence.hours === 1 ? 'varje timme' : `var ${cadence.hours}:e timme`;
+  return assistantRoutineScheduleText({ ...cadence, time: assistantWatchTimes(cadence).join(', ') });
+}
+export function assistantWatchFrequency(cadence: AssistantWatchCadence): string {
+  const weekly = 'time' in cadence && assistantRoutineDays(cadence).length < 7;
+  const runs = weekly ? Math.round(assistantWatchRunsPerDay(cadence) * 7) : assistantWatchRunsPerDay(cadence);
+  return `${runs} ${runs === 1 ? 'körning' : 'körningar'} per ${weekly ? 'vecka' : 'dygn'}`;
+}
 /** A routine's share of the shared schedule, in runs a day. */
 export const assistantRoutineRunsPerDay = (schedule: AssistantRoutineSchedule): number => assistantRoutineDays(schedule).length / 7;
 /** The same limit counted over watches and routines together, worded for both. */

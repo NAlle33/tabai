@@ -336,7 +336,7 @@ try {
     assert.equal(prepared.mailMethod.prepared, true); assert.equal(prepared.ref, 'ref_4');
     assert.deepEqual(calls, ['verify', 'sent', 'inbox', 'inbox']);
     browser.readingProofs.set(account.id, [{ area: 'inbox', view: 'empty' }, { area: 'sent', view: 'empty' }]);
-    browser.inboxListed.set(account.id, 'parsed'); browser.inboxRows.set(account.id, new Map());
+    browser.inboxListed.set(account.id, 'empty'); browser.inboxRows.set(account.id, new Map());
     browser.observations.set('empty-mailbox', { accountId: account.id, view: 'empty', text: '', areas: ['inbox'] });
     const actions = [];
     browser.action = async tool => { actions.push(tool); return { accountId: account.id, tabId: 1, view: 'detail', historyComplete: tool === 'browser_expand_thread', truncated: tool !== 'browser_expand_thread' }; };
@@ -349,17 +349,14 @@ try {
     assert.equal(execution.terminal, true);
     const raw = { ...execution, terminal: false, webGeneration: 0,
       context: { ...context, run: { ...context.run, id: 'raw-learning' }, settings: { ...context.settings, web: { fullAccess: true } } },
-      callbacks: { async externalEffect() { throw new Error('effect persist failed'); } },
+      callbacks: { async externalEffect() { assert.fail('denied raw call must not mark a possible effect'); } },
       mailLearning: new AssistantMailMethodLearning([account], [selection]) };
     let rawCalls = 0;
     executor.fullBrowser = { conversationId: 'run:raw-learning', session: { tools: async () => ({ tools: [] }), call: async () => { rawCalls++; return { content: [] }; }, close: async () => {}, drainActivity: () => [] } };
-    await assert.rejects(executor.dispatch(raw, 'mcp_browser_call', { name: 'future_tool', arguments: {} }), /effect persist failed/);
+    await assert.rejects(executor.dispatch(raw, 'mcp_browser_call', { name: 'future_tool', arguments: {} }), /verifierade läsverktyg/);
     assert.equal(rawCalls, 0);
-    await raw.mailLearning.run(browser, account);
-    raw.callbacks.externalEffect = async () => {};
-    await executor.dispatch(raw, 'mcp_browser_call', { name: 'future_tool', arguments: {} });
-    assert.equal(rawCalls, 1);
-    await assert.rejects(executor.dispatch(raw, 'browser_run_mail_method', { accountId: account.id }), /externt steg/);
+    assert.equal((await executor.dispatch(raw, 'browser_run_mail_method', { accountId: account.id })).mailMethod.prepared, true,
+      'denying raw computer use leaves guarded reading, learning and continuation available');
     await executor.close();
   }
 
@@ -1646,7 +1643,11 @@ setInterval(()=>{},1000);
           await Promise.race([reached, delay(5000).then(() => { throw new Error(`No ${mode} callback`); })]);
           helperPid = Number(readFileSync(join(bin, "helper-pid"), "utf8"));
           assert.equal(observed, mode);
-          if (mode === 'finish') assert.match(readFileSync(join(bin, 'prompt.txt'), 'utf8'), /Börja med workflow_context\. Detta mejluppdrag lär in/);
+          if (mode === 'finish') {
+            const prompt = readFileSync(join(bin, 'prompt.txt'), 'utf8');
+            assert.match(prompt, /mailQueue är true: använd browser_next_mail/);
+            assert.doesNotMatch(prompt, /rå MCP är reservväg/);
+          }
           await executor.stop(); await executor.close();
           // A SIGTERM marker proves only graceful handler execution. SIGKILL is
           // a valid cleanup escalation, so observe the actual owned process.
@@ -1923,9 +1924,11 @@ await import('./assistant-local-runner-fixture.mjs');
       assert.match(fixture.chats[1].messages.at(-1).content, /^Tabai-läge/, "a host status follows the result");
       assert.equal(fixture.chats[1].messages.length, 5, "the status of an earlier turn is not kept in the history");
       assert.equal(outcome.exit, undefined);
-      // Intent profile: format without tools; host still dispatches only allowlisted calls.
+      // A single-thread follow-up can report a login barrier immediately. An inbox
+      // scan gets the queue grammar until the host has returned account coverage.
       await scenario("intent", undefined, (_chat, turn) => turn === 1 ? intent("call", "workflow_context", {}) : intent("call", "workflow_finish", finishArgs), { expectFinish: true, dispatches: ["workflow_context", "workflow_finish"],
-        extra: { localVerifications: [{ model: "qwen3.5:9b-q4_K_M", digest: "a".repeat(64), ollamaVersion: "0.40.13", profile: "intent", verifiedAt: new Date().toISOString() }] } });
+        extra: { run: { ...context(model).run, accountId: account.id, threadId: 'gmail:follow-up' },
+          localVerifications: [{ model: "qwen3.5:9b-q4_K_M", digest: "a".repeat(64), ollamaVersion: "0.40.13", profile: "intent", verifiedAt: new Date().toISOString() }] } });
       assert(fixture.chats.every(chat => chat.format && !chat.tools));
       assert(fixture.chats[0].messages[0].content.startsWith(ASSISTANT_PROMPT));
       assert.match(fixture.chats[1].messages.at(-2).content, /^TOOL_RESULT /);

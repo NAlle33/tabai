@@ -57,7 +57,7 @@ export async function assistantFeaturePanelChecks({ ui, rpc, panelSession, until
   check('a watch card shows title, target, condition, schedule and model with Godkänn and Avvisa', () => {
     assert.equal(watchCard.title, 'Bevaka: Syntetisk produktsida');
     assert.match(watchCard.detail, /Sida: https:\/\/example\.test\/produkt[\s\S]*Villkor: Priset sjunker under 400 kr[\s\S]*Schema: varje dag kl\. 08:00[\s\S]*Modell: Lokal · Qwen3\.5 4B/);
-    assert.deepEqual(watchCard.buttons, ['Godkänn', 'Avvisa']);
+    assert.deepEqual(watchCard.buttons, ['Godkänn', 'Avvisa', 'Provkör']);
   });
   await clickText('[data-watch-card] button', 'Godkänn');
   await until(() => ui(`document.querySelector('${scope} [data-watch-card]').dataset.status==='applied'`), 'watch card confirmed');
@@ -77,7 +77,7 @@ export async function assistantFeaturePanelChecks({ ui, rpc, panelSession, until
   check('Bevakningar lists title, target, condition, schedule, last result and status with Kör nu, Pausa and Ta bort', () => {
     assert.match(listed.text, /Syntetisk produktsida[\s\S]*Villkor: Priset sjunker under 400 kr[\s\S]*Varje dag kl\. 08:00 · 1 körning per dygn[\s\S]*Inte körd ännu\./);
     assert.equal(listed.href, 'https://example.test/produkt'); assert.equal(listed.state, 'Aktiv');
-    assert.deepEqual(listed.buttons, [['Kör nu', false], ['Pausa', false], ['Ta bort', false]]);
+    assert.deepEqual(listed.buttons, [['Kör nu', false], ['Pausa', false], ['Ändra tid', false], ['Historik', false], ['Ta bort', false]]);
     assert.equal(listed.shown, true, 'the row and its buttons are on screen in the open list');
     assert.match(intro, /Be om en bevakning i chatten[\s\S]*webbåtkomsten i chatten är på/);
   });
@@ -105,6 +105,17 @@ export async function assistantFeaturePanelChecks({ ui, rpc, panelSession, until
   await until(() => ui(`!!document.querySelector('${card} ${watchRow} .assistant-watch-trend')`), 'trend with values');
   const trend = await ui(`(()=>{const row=document.querySelector('${card} ${watchRow}'),line=row.querySelector('.assistant-watch-trend');return {values:line.querySelector('.assistant-watch-trend-values').textContent,label:line.querySelector('.assistant-watch-trend-label').textContent,direction:line.dataset.direction,spoken:line.querySelector('.visually-hidden')?.textContent,folded:!!row.querySelector('.assistant-watch-history'),shown:line.getClientRects().length>0,beforeActions:!!(line.compareDocumentPosition(row.querySelector('.assistant-actions'))&Node.DOCUMENT_POSITION_FOLLOWING)};})()`);
   await capturePanelShots({ ui, rpc, panelSession, artifactDir, until }, card, 'watches-trend', async () => { if (await surface() !== 'watches') await openList(); }, [375, 1440]);
+  await clickText(`${watchRow} button`, 'Historik');
+  const chart = `${watchList} .watch-timeline`;
+  await until(() => visible(`${chart} .watch-chart-dot`), 'watch graph visible');
+  await click(`${chart} .watch-chart-dot`);
+  assert.match(await ui(`document.querySelector('${card} ${chart} .watch-chart-point').textContent`), /164 öre/);
+  assert.match(await ui(`document.querySelector('${card} ${watchRow} .watch-difference').textContent`), /Före120 öre.*Nu48 öre/);
+  await choose(`${chart} [name="watch-status"]`, 'changed');
+  assert.equal(await ui(`document.querySelectorAll('${card} ${chart} .watch-chart-dot').length`), 1);
+  await choose(`${chart} [name="watch-status"]`, '');
+  await click(`${chart} > summary`);
+  check('the graph selects a reading, highlights the changed amount and filters to hits', () => {});
   await command('correct', { action: 'chat-fixture-watch-history', values: 'false' }); await refresh();
   await until(() => ui(`!!document.querySelector('${card} ${watchRow} .assistant-watch-history')`), 'folded history');
   const folded = await ui(`(()=>{const row=document.querySelector('${card} ${watchRow}'),details=row.querySelector('.assistant-watch-history');return {open:details.open,summary:details.querySelector('summary').textContent,entries:[...details.querySelectorAll('li')].map(item=>[item.querySelector('.assistant-watch-outcome').textContent.split(' · ')[0],item.querySelector('.module-summary').textContent]),trend:!!row.querySelector('.assistant-watch-trend')};})()`);
@@ -121,7 +132,7 @@ export async function assistantFeaturePanelChecks({ ui, rpc, panelSession, until
   check('a watch Tabai paused after three failed runs says so in the list and can be resumed', () => {
     assert.equal(failing.state, 'Pausad efter misslyckanden');
     assert.equal(failing.note, 'Tabai pausade bevakningen efter 3 misslyckade körningar i rad. Återuppta den när sidan går att läsa igen.');
-    assert.match(failing.outcome, /^Kunde inte köras · /); assert.deepEqual(failing.buttons, ['Kör nu', 'Återuppta', 'Ta bort']);
+    assert.match(failing.outcome, /^Kunde inte köras · /); assert.deepEqual(failing.buttons, ['Kör nu', 'Återuppta', 'Ändra tid', 'Historik', 'Ta bort']);
   });
   await clickText(`${watchRow} button`, 'Återuppta');
   await until(() => ui(`document.querySelector('${card} ${watchRow} .assistant-watch-state').textContent==='Aktiv' && !document.querySelector('${card} ${watchRow} .assistant-watch-failures')`), 'resumed after failed runs');
@@ -133,8 +144,31 @@ export async function assistantFeaturePanelChecks({ ui, rpc, panelSession, until
   await command('correct', { action: 'chat-fixture-watch-capacity' }); await refresh();
   await until(async () => !await visible(`${watchList} .assistant-watch-capacity`), 'capacity warning gone with the extra watches');
   check('the list warns when the enabled watches need more than twelve runs an hour', () => assert.match(capacity, /fler än 12 körningar i timmen[\s\S]*högst en bevakning var femte minut/));
+  await clickText(`${watchRow} button`, 'Ändra tid');
+  await click(`${watchRow} [name="watch-day"][value="7"]`);
+  await clickText(`${watchRow} button`, 'Lägg till tid');
+  await type(`${watchRow} .watch-times > :last-child [name="watch-time"]`, '16:35');
+  await refresh();
+  await until(() => ui(`document.querySelector('${card} .assistant-workspace').getAttribute('aria-busy')==='false'`), 'editor available after polling');
+  await clickText(`${watchRow} button`, 'Spara schema');
+  await until(async () => (await status()).chat.watches[0].cadence.additionalTimes?.[0] === '16:35', 'watch schedule saved');
+  assert.deepEqual((await status()).chat.watches[0].cadence.days, [1, 2, 3, 4, 5, 6]);
+  await until(() => ui(`!document.querySelector('${card} ${watchRow} .watch-editor')`), 'schedule editor closed');
+  await clickText(`${watchRow} button`, 'Ändra tid');
+  await click(`${watchRow} [name="watch-day"][value="7"]`);
+  await clickText(`${watchRow} button`, 'Ta bort tid');
+  await clickText(`${watchRow} button`, 'Spara schema');
+  await until(async () => !(await status()).chat.watches[0].cadence.additionalTimes, 'daily schedule restored');
+  check('the schedule editor preserves a weekday and time draft across polling and saves both', () => {});
   // The model and notices stay under Inställningar → Bevakningar.
   await show('settings', 'watches');
+  await click('[name="watch-quiet"]');
+  await type('[name="watch-quiet-to"]', '06:35');
+  await clickText('.assistant-watch-settings button', 'Spara tysta timmar');
+  await until(async () => (await status()).chat.watchQuiet?.to === '06:35', 'quiet hours saved');
+  await click('[name="watch-quiet"]');
+  await clickText('.assistant-watch-settings button', 'Spara tysta timmar');
+  await until(async () => !(await status()).chat.watchQuiet, 'quiet hours off');
   const model = await ui(`({value:document.querySelector('${card} [name="watch-model"]').value,cost:document.querySelector('${card} .assistant-watch-cost').textContent,cloud:document.querySelector('${card} .assistant-watch-cost').dataset.cloud})`);
   await choose('[name="watch-model"]', 'codex:gpt-6.1-terra');
   await until(async () => (await status()).chat.watchModel === 'codex:gpt-6.1-terra' && await ui(`document.querySelector('${card} .assistant-watch-cost').dataset.cloud==='true'`), 'cloud watch model saved');

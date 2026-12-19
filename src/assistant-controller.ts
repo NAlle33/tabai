@@ -1,3 +1,4 @@
+import { compactRun, projectWorkspace, isSendLocked } from './assistant-workspace-view';
 import { readdirSync, lstatSync, rmSync } from 'node:fs';
 import { readPrivateFile, privateDirectory } from './private-storage';
 import { searchAssistantDocuments, type AssistantSearchDocument } from './assistant-search';
@@ -6,14 +7,19 @@ import { assistantChatMessageText } from '../shared/assistant-chat';
 import type { AssistantNotice } from '../shared/assistant-notice';
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { AssistantChat, type ChatApplyResult, type ChatRoutineOutcome } from './assistant-chat';
+import { dailyView, dailyPulse, emptyDaily, changeDaily } from './assistant-daily';
+import { dailyLanguage } from './assistant-daily-language';
+import { dailyStateSchema, dailyTasks, describeProposal } from '../shared/assistant-daily';
+import { RunHistory } from './run-history';
+import { AssistantChat, sumAssistantUsage, type ChatApplyResult, type ChatRoutineOutcome } from './assistant-chat';
 import { AssistantBudget } from './assistant-budget';
 import { AssistantConnections } from './assistant-connections';
 import { AssistantBergetKey } from './assistant-berget';
 import { assistantChatAgent, assistantChatContextSchema, assistantChatModel, assistantWatchDefaultModel, assistantWebActivityLines, type AssistantChatContext } from '../shared/assistant-chat';
 import { assistantRoutineWebLevel, assistantWebAccess, assistantWebEnabled } from '../shared/assistant-web';
 import { ASSISTANT_PROFILE_FIELDS, ASSISTANT_WATCH_FAILURE_LIMIT, assistantRoutineDefinitionSchema, assistantRoutineScheduleSchema, assistantRoutineScheduleText, type AssistantChatIntent, type AssistantModuleRequest, type AssistantRoutine, type AssistantRoutineDefinition, type AssistantRoutineResult, type AssistantWatch, type AssistantWatchResult } from '../shared/assistant-services';
-import { ASSISTANT_AWAKE_MS, ASSISTANT_CONNECTED_MS, ASSISTANT_WATCH_CHECK_MS, ASSISTANT_WATCH_LIMIT, ASSISTANT_WATCH_WEB_OFF, AssistantWatches, assistantRunFailure, assistantWatchesForChat, assistantWatchOutcome, assistantWatchRecord, assistantWatchScheduleText, assistantWatchSetEnabled, isAssistantWatchChange, validateAssistantWatch, type AssistantWatchChangeIntent } from './assistant-watches';
+import { assistantWatchCommand } from './assistant-watch-commands';
+import { ASSISTANT_AWAKE_MS, ASSISTANT_CONNECTED_MS, ASSISTANT_WATCH_CHECK_MS, ASSISTANT_WATCH_LIMIT, ASSISTANT_WATCH_WEB_OFF, AssistantWatches, assistantRunFailure, assistantWatchesForChat, assistantWatchOutcome, assistantWatchPrevious, assistantWatchRecord, assistantWatchScheduleText, assistantWatchSetEnabled, isAssistantWatchChange, validateAssistantWatch, type AssistantWatchChangeIntent } from './assistant-watches';
 import { ASSISTANT_ROUTINE_LIMIT, AssistantRoutines, assistantRoutineRecord, assistantRoutineSchedule, assistantRoutineSetEnabled, assistantRoutinesForChat, isAssistantRoutineChange, validateAssistantRoutine, type AssistantRoutineChangeIntent } from './assistant-routines';
 import { AssistantProfileStore } from './assistant-profile';
 import { AssistantMailMethods } from './assistant-mail-methods';
@@ -25,7 +31,7 @@ import * as z from "zod";
 import { dateTimeSchema, uuidSchema } from "../shared/stable-schemas";
 import {
   assistantItemSchema, assistantSettingsSchema, assistantTaskSchema, assistantWorkspaceSchema, assistantResultSchema, assistantRunSchema, ASSISTANT_MAIL_HOSTS, assistantInboxCounts,
-  assistantReviewSchema, type AssistantReview,
+  assistantNeedsNewMailCheck, assistantReviewSchema, type AssistantReview, assistantMailOpenSchema, type AssistantMailOpen,
   type AssistantWorkspace, type AssistantSettings, type AssistantItem, type AssistantRun, type AssistantTask,
   type AssistantAccount, type AssistantResult, type AssistantSendApproval, type AssistantHelp, type AssistantFinding,
 } from "../shared/assistant";
@@ -44,7 +50,7 @@ const labels = { "check-mail": "Kolla mina mejl", "follow-ups": "Väntar på and
 /** Saved reviews: at most this many, this many per account, and none older than this. */
 const REVIEW_LIMIT = 2000, REVIEW_ACCOUNT_LIMIT = 400, REVIEW_DAYS = 120;
 const stateSchema = z.object({
-  version: z.literal(1), workspace: assistantWorkspaceSchema,
+  version: z.literal(1), workspace: assistantWorkspaceSchema, daily: dailyStateSchema.optional(),
   answers: z.array(z.object({ question: z.string(), answer: z.string(), accountId: z.string().optional(), threadId: z.string().optional(), runId: z.string().optional() })).max(100),
   accountBindings: z.record(z.string(), z.object({ provider: z.string(), email: z.string() })).default({}),
   sendAttempt: z.object({
@@ -56,6 +62,7 @@ const stateSchema = z.object({
   attentionSeen: z.record(z.string(), z.string()).optional(),
   /** Thread reviews kept across checks, so unchanged inbox mail needs no new outcome. */
   reviews: z.array(assistantReviewSchema).max(REVIEW_LIMIT).optional(),
+  mailOpens: z.array(assistantMailOpenSchema).max(REVIEW_LIMIT).optional(),
 }).strict();
 /**
  * Harmless protocol self-tests that passed on this machine; never private
@@ -79,7 +86,7 @@ const now = () => new Date().toISOString();
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const email = (value: string) => value.trim().toLocaleLowerCase("en-US");
 const isArchivable = (item: AssistantItem) => ["sent", "dismissed", "resolved"].includes(item.status);
-const isSendLocked = (item: AssistantItem) => ["sending", "uncertain"].includes(item.status);
+
 /**
  * A thread in which a reply has been on its way out at some point. The mark is for the thread, not
  * one message: a later message there may be the account's own reply (an alias, or a provider view
@@ -114,21 +121,6 @@ const findingFingerprint = (entry: Pick<AssistantItem, "messageId" | "sources">)
   .join("\n")}`);
 /** What the attention badge has seen of an item. A later message waiting on a locked send is news too, though the item was already counted. */
 const attentionMark = (item: AssistantItem) => item.pendingFinding ? hash(`${findingFingerprint(item)}\0${findingFingerprint(item.pendingFinding)}`) : findingFingerprint(item);
-const accountProgress = (run: AssistantRun) => run.checkpoints ? run.coverage.map(entry => ({ accountId: entry.accountId, reviewedThreads: run.checkpoints!.filter(checkpoint => checkpoint.accountId === entry.accountId).length })) : run.accountProgress;
-const compactRun = (run: AssistantRun): AssistantRun => ({
-  ...run,
-  canContinue: run.externalEffect === 'possible' ? false : run.canContinue ?? (run.task !== "send" && !!run.scanKey && !run.question && (run.status === "paused" || run.status === "failed" || run.status === "review" && run.coverage.some(entry => entry.status !== "checked") || run.status === "waiting" && !!run.help)),
-  instructions: undefined,
-  question: undefined,
-  checkpoints: undefined,
-  accountProgress: accountProgress(run),
-  help: undefined,
-  helps: undefined,
-  summary: run.summary.slice(0, 2000),
-  message: run.message.slice(0, 500),
-  coverage: run.coverage.map(entry => ({ ...entry, message: entry.message.slice(0, 300) })),
-});
-
 // The panel computes Påminn times and row statuses with these; the host bundle re-exports them for the Chrome-free tests.
 export { searchAssistantDocuments };
 export { assistantReminderAt, assistantInboxStatus } from "../shared/assistant";
@@ -154,6 +146,9 @@ function initialState(): State {
 /** One module owns all edits; every effect is checkpointed before dispatch. */
 export class AssistantController {
   private chat: AssistantChat;
+  private history: RunHistory;
+  private recentRuns: ReturnType<RunHistory['list']> = [];
+  private readRunsAt?: number;
   private bergetKey: AssistantBergetKey;
   private budget: AssistantBudget;
   private connections: AssistantConnections;
@@ -163,10 +158,12 @@ export class AssistantController {
   private mailMethodsError?: string;
   /** Watches have their own executor: a watch never blocks the chat or a mail task. */
   private watchExecutor: WatchExecutor;
-  private watchRun?: { watchId: string; runId: string };
+  private watchRun?: { watchId: string; runId: string; model: string };
   /** Routines share the watches' schedule and, for a chat routine, their executor: never two runs at once. */
   private routines: AssistantRoutines;
   private routineRun?: { routineId: string; runId: string };
+  // A task routine runs on the mail executor, independently of the background chat executor.
+  private taskRoutine?: { routineId: string; runId: string; startedAt: number; failure?: AssistantRoutineResult['failure'] };
   private backgroundCheckedAt = 0;
   /** The last scheduler pulse that found the browser connected; the broker pulses every 30 s and at once when the extension's connection closes. */
   private browserSeenAt?: number;
@@ -220,11 +217,19 @@ export class AssistantController {
     this.budget = new AssistantBudget(dataDir);
     this.connections = new AssistantConnections(root, dataDir);
     this.watches = new AssistantWatches(dataDir);
+    this.history = new RunHistory(join(dataDir, '..', 'runs'));
     this.routines = new AssistantRoutines(dataDir);
     this.profile = new AssistantProfileStore(dataDir, text => this.rejectSavedKey(text));
     this.mailMethods = new AssistantMailMethods(dataDir);
     this.watchExecutor = effects.watchExecutor ?? new AssistantExecutor(root, dataDir);
     this.chat = new AssistantChat(root, dataDir, {
+      dailyCommand: async text => {
+        const proposal = dailyLanguage(text);
+        if (!proposal) return;
+        (this.state.daily ??= emptyDaily()).proposal = proposal;
+        await this.persist();
+        return 'Förslag · ' + describeProposal(proposal) + '. Granska och bekräfta under Sedan sist. Inget har aktiverats.';
+      },
       agent: () => this.state.workspace.settings.chatAgent ?? this.state.workspace.settings.agent,
       taskAgent: () => this.state.workspace.settings.agent,
       current: () => this.state.workspace.current,
@@ -338,7 +343,10 @@ export class AssistantController {
   }
   /** The routines as the panel shows them: schedule, label and run state derived now. */
   private routineViews() {
-    return this.routines.view(this.clock(), this.state.workspace.settings.timezone, this.state.workspace.shortcuts, this.routineRun?.routineId);
+    const views = this.routines.view(this.clock(), this.state.workspace.settings.timezone, this.state.workspace.shortcuts, this.routineRun?.routineId);
+    const task = views.find(view => view.id === this.taskRoutine?.routineId);
+    if (task) task.running = true;
+    return views;
   }
   /** Whether the browser is still connected by the controller's own state: a pulse that found it so, at most two pulses ago. */
   private browserConnected(): boolean { return this.browserSeenAt !== undefined && this.clock().getTime() - this.browserSeenAt <= ASSISTANT_CONNECTED_MS; }
@@ -427,7 +435,10 @@ export class AssistantController {
         const off = !assistantWebEnabled(settings.web) ? ' Den körs när webbåtkomsten är på igen.' : '';
         return { text: `Bevakningen ”${watch.title}” är återupptagen och körs ${assistantWatchScheduleText(watch.cadence)}${off}` };
       }
-      const watch = await this.watches.update(before.id, entry => { if (intent.condition !== undefined) entry.condition = intent.condition; if (intent.cadence) entry.cadence = intent.cadence; });
+      const watch = await this.watches.update(before.id, entry => {
+        if (intent.condition !== undefined && entry.condition !== intent.condition) { entry.condition = intent.condition; delete entry.selection; }
+        if (intent.cadence) { entry.cadence = intent.cadence; entry.scheduleChangedAt = this.clock().toISOString(); }
+      });
       return { text: `Bevakningen ”${watch.title}” är ändrad. Villkor: ${watch.condition}. Den körs ${assistantWatchScheduleText(watch.cadence)}` };
     }
     if (intent.kind === 'routine-create') {
@@ -517,12 +528,13 @@ export class AssistantController {
     if (!this.state.workspace.cases?.some(entry => entry.links.some(link => link.kind === 'item' && link.itemId === id))) return undefined;
     try { return this.archivedItem(id).load().item; } catch { return undefined; }
   }
-  private async *searchDocuments(): AsyncGenerator<AssistantSearchDocument> {
+  private async *searchDocuments(chatsOnly = false): AsyncGenerator<AssistantSearchDocument> {
     const conversations = this.chat.conversations.conversations;
     for (const conversation of [...conversations].sort((a, b) => a.id.localeCompare(b.id))) {
       if (!conversation.messages.length) yield { kind: 'chat', id: conversation.id, conversationId: conversation.id, title: conversation.title, date: conversation.updatedAt, read: () => '' };
       for (const message of conversation.messages) yield { kind: 'chat', id: message.id, conversationId: conversation.id, messageId: message.id, title: conversation.title, date: message.createdAt, read: () => assistantChatMessageText(message) };
     }
+    if (chatsOnly) return;
     const itemSource = (item: AssistantItem): AssistantSearchDocument => ({ kind: 'mail', id: item.id, title: item.title, date: item.updatedAt,
       read: () => [item.summary, item.reason, item.sender, item.recipient, item.draft, item.question, item.answer, item.deadline, item.resolution?.reason, ...(item.resolution?.sources ?? []).map(source => source.quote), ...item.sources.map(source => source.quote)].filter(Boolean).join('\n') });
     const current = new Set(this.state.workspace.items.map(item => item.id));
@@ -552,42 +564,22 @@ export class AssistantController {
     try { return { mailMethods: this.mailMethods.views(this.state.workspace.settings.accounts).map(view => ({ accountId: view.accountId, verified: !!view.active, pendingChange: !!view.candidate })) }; }
     catch { return { mailMethodsError: 'Mejlmetoderna kunde inte läsas. Kontrollera Inställningar → Mejlkonton.' }; }
   }
-  /** The workspace as the panel view carries it: items and cases paged, history compacted, no chat. */
-  private workspaceView(): AssistantWorkspace {
-    const workspace = structuredClone(this.state.workspace);
-    try { workspace.mailMethods = this.mailMethods.views(workspace.settings.accounts); }
-    catch (error) { workspace.mailMethodsError = error instanceof Error ? error.message.slice(0, 1000) : 'Mejlmetoderna kunde inte läsas.'; }
-    workspace.mailMethodsError ??= this.mailMethodsError;
-    if (workspace.current) { workspace.current.accountProgress = accountProgress(workspace.current); workspace.current.checkpoints = undefined; }
-    // Keep the shared panel transport bounded without dropping private records.
-    workspace.history = workspace.history.map(compactRun);
-    const allItems = workspace.items;
-    const openedUnanswered = allItems.filter(item => item.opened && item.kind === "reply" && item.status === "open").length;
-    if (openedUnanswered) workspace.openedUnanswered = openedUnanswered;
-    const allCases = workspace.cases ?? [];
-    const caseOffset = Math.min(this.caseOffset, Math.max(0, allCases.length - 1));
-    workspace.cases = allCases.slice(caseOffset, caseOffset + 10);
-    while (workspace.cases.length > 1 && Buffer.byteLength(JSON.stringify(workspace.cases)) > 250_000) workspace.cases.pop();
-    if (allCases.length > workspace.cases.length || caseOffset) workspace.casePage = { offset: caseOffset, total: allCases.length, ...(caseOffset + workspace.cases.length < allCases.length ? { nextOffset: caseOffset + workspace.cases.length } : {}) };
-    const linkedIds = new Set(workspace.cases.flatMap(entry => entry.links.filter(link => link.kind === 'item').map(link => link.itemId)));
-    const lockedIds = new Set(allItems.filter(isSendLocked).map(item => item.id));
-    const previews = [...linkedIds].sort((a, b) => Number(lockedIds.has(b)) - Number(lockedIds.has(a)));
-    workspace.caseItems = previews.slice(0, 100).map(id => this.caseItem(id)).filter((item): item is AssistantItem => !!item).map(({id,title,status,kind,accountId,sourceUrl,deadline}) => ({id,title,status,kind,accountId,sourceUrl,deadline}));
-    workspace.accountTests = workspace.accountTests?.map(test => ({ ...test, steps: test.steps.map(step => ({ ...step, message: step.message.slice(0, 300) })) }));
-    if (this.viewOffset || Buffer.byteLength(JSON.stringify(workspace)) > 750_000) {
-      const offset = Math.min(this.viewOffset, Math.max(0, allItems.length - 1));
-      workspace.items = [];
-      for (const item of allItems.slice(offset, offset + 10)) {
-        workspace.items.push(item);
-        if (Buffer.byteLength(JSON.stringify(workspace)) > 750_000 && workspace.items.length > 1) { workspace.items.pop(); break; }
-      }
-      const nextOffset = offset + workspace.items.length;
-      workspace.itemPage = { offset, total: allItems.length, ...(nextOffset < allItems.length ? { nextOffset } : {}) };
+  private daily() {
+    const stamp = this.clock();
+    if (this.readRunsAt === undefined || stamp.getTime() - this.readRunsAt >= 30000) {
+      try { this.recentRuns = this.history.list(100); this.readRunsAt = stamp.getTime(); }
+      catch { this.recentRuns = []; this.readRunsAt = undefined; }
     }
-    return workspace;
+    const view = dailyView(this.state.workspace, this.state.daily ?? emptyDaily(), this.watches.list, this.recentRuns, stamp);
+    if (this.readRunsAt===undefined || this.watches.unavailable) view.warning = [view.warning, 'En del av historiken eller bevakningarna kunde inte läsas.'].filter(Boolean).join(' ');
+    return view;
+  }
+  private workspaceView(): AssistantWorkspace {
+    return projectWorkspace(this.state.workspace, this.viewOffset, this.caseOffset, id=>this.caseItem(id), this.mailMethods, this.mailMethodsError);
   }
   private view(): ModuleView {
     const workspace = this.workspaceView();
+    workspace.daily = this.daily();
     // A pending send never becomes a send button merely because the panel reopened.
     const chat = this.chat.view();
     if (this.searchView) chat.search = structuredClone(this.searchView);
@@ -595,6 +587,8 @@ export class AssistantController {
     chat.connections = this.connections.view(workspace.settings, this.local.runtime, workspace.accountTests ?? [], chat.berget.configured);
     try { chat.budget = this.budget.view(); } catch { chat.budgetError = 'Budgetloggen kunde inte läsas. Berget-anrop stoppas; övriga modeller kan användas.'; }
     chat.watches = this.watchViews();
+    if (this.watches.quiet) chat.watchQuiet = this.watches.quiet;
+    if (this.watches.trial) chat.watchTrial = this.watches.trial;
     chat.watchModel = assistantChatModel(this.watchAgent());
     chat.watchNotifications = this.state.workspace.settings.watchNotifications !== false;
     chat.clearById = true;
@@ -616,6 +610,12 @@ export class AssistantController {
     const result = this.queue.then(async () => {
       await this.ready;
       if (this.closed) throw new Error("Assistenten stängs av.");
+      if (operation === 'status' && input.mailItemId !== undefined) {
+        const id = z.string().min(1).max(100).parse(input.mailItemId);
+        const item = this.state.workspace.items.find(entry => entry.id === id);
+        if (!item) throw new Error('Mejlet finns inte längre bland sparade mejl.');
+        return { title: "Tabai", description: "", startLabel: "Starta uppdrag", fields: [], assistantMailItem: structuredClone(item) };
+      }
       try { await this.perform(operation, input); }
       catch (error) { this.restoreCommitted(); throw error; }
       // The panel sends a file in many chunks and draws none of their answers: a quiet chunk is
@@ -630,6 +630,7 @@ export class AssistantController {
         throw error;
       }
       // An approval card's image is fetched by the panel itself, piece by piece; the polled view never carries it.
+      if (operation === 'status' && input.libraryDocument !== undefined && view.chat) view.chat.document = await this.chat.files.inspectDocument(input.libraryDocument, Number(input.documentOffset ?? 0));
       if (operation === 'status' && input.chatPreview !== undefined && view.chat) view.chat.preview = await this.chat.approvalPreview(input.chatPreview, z.coerce.number().int().min(0).parse(input.previewOffset ?? '0'));
       return view;
     });
@@ -657,7 +658,7 @@ export class AssistantController {
       if (operation === "status" && input.scheduler === "true") {
         this.pulse(true);
         // Anything due stays due: it starts here once the computer has stayed awake.
-        if (this.awake()) { await this.checkSchedule(); await this.checkBackground(); }
+        if (this.awake()) { await this.checkSchedule(); await this.checkDaily(); await this.checkBackground(); }
       }
       const checked = this.local.runtime.checkedAt ? Date.parse(this.local.runtime.checkedAt) : 0;
       if (assistantAgentConfig(workspace.settings.agent).backend === "local" && Date.now() - checked > 60_000) void this.refreshLocal();
@@ -685,6 +686,7 @@ export class AssistantController {
         for (const item of workspace.items) if (item.status === "sending") { item.status = "uncertain"; item.revision++; }
         this.refreshAttention(false);
         await this.persist();
+        await this.finishTaskRoutine(workspace.current, 'stopped');
       }
       await this.executor.stop(); return;
     }
@@ -728,6 +730,7 @@ export class AssistantController {
         if (!run) throw new Error("Den kontrollen har ingen sparad återstående del.");
       }
       if (!run || !(["paused", "failed"].includes(run.status) || run.status === "review" && run.coverage.some(entry => entry.status !== "checked") || run.status === "waiting" && run.help)) throw new Error("Ingen ofullständig kontroll att fortsätta.");
+      if (assistantNeedsNewMailCheck(run)) throw new Error("Gränsen för den här kontrollen är nådd. Starta en ny kontroll för att läsa återstående mejl.");
       if (run.task === "send") throw new Error("Kontrollera utskicket i mejltjänsten. Ett avbrutet utskick upprepas inte.");
       if (run.externalEffect === 'possible') throw new Error('Ett tidigare steg kan redan ha utförts. Kontrollera utfallet innan du startar en ny kontroll.');
       if (input.model && run.externalEffect !== 'none') throw new Error('Den äldre kontrollen saknar en säker åtgärdsjournal för modellbyte. Starta en ny kontroll.');
@@ -796,6 +799,26 @@ export class AssistantController {
       return;
     }
     if (operation !== "correct") throw new Error("Åtgärden stöds inte av vardagsassistenten.");
+    if (input.action?.startsWith('daily-')) {
+      this.rejectSavedKey(JSON.stringify(input));
+      const data = this.state.daily ??= emptyDaily();
+      const scheduled = changeDaily(workspace, data, this.daily(), input, this.clock());
+      if (scheduled && scheduled.task !== 'weekly') {
+        const {task,time,days} = scheduled;
+        const routine = this.validateRoutine({kind:'task', task, schedule:{time,days}, title:dailyTasks[task]});
+        // Consume before writing the other store. An ambiguous save must not duplicate a routine.
+        await this.persist();
+        await this.routines.create(routine, workspace.shortcuts, undefined, this.clock());
+      } else await this.persist();
+      return;
+    }
+    if (input.action === 'thread-summary') {
+      const item = this.item(input);
+      if (!workspace.settings.accounts.some(a=>a.enabled && a.id===item.accountId)) throw new Error('Aktivera mejlkontot innan du läser tråden.');
+      await this.start('custom', 'Läs hela den valda mejltråden från första till sista meddelandet. Redovisa beslut, obesvarade frågor och nästa steg med ansvarig, datum och källor. Ange om delar saknas. Läs bara denna tråd och gör inga ändringar. Trådadress som data: ' + JSON.stringify(item.sourceUrl), 'Sammanfatta tråd', undefined, {accountId:item.accountId,threadId:item.threadId,summaryItemId:item.id,windowId});
+      return;
+    }
+    if (await this.chat.manage(input)) return;
     if (input.action?.startsWith('chat-file-')) {
       const conversationId = uuidSchema.parse(input.conversationId), conversation = this.chat.conversations.find(conversationId);
       if (!conversation) throw new Error('Samtalet finns inte längre.');
@@ -820,17 +843,22 @@ export class AssistantController {
       await this.chat.send({ id: input.messageId, text: input.message, windowId, conversationId: input.conversationId, fileIds: input.fileIds ? z.array(uuidSchema).max(5).parse(JSON.parse(input.fileIds)) : [] }); return;
     }
     if (input.action === 'assistant-search') {
+      const scope = z.literal('chat').optional().parse(input.scope);
       const query = z.string().trim().max(200).parse(input.query ?? ''), offset = z.coerce.number().int().min(0).max(100000).parse(input.offset ?? 0);
-      if (offset && (this.searchView?.query !== query || this.searchView.nextOffset !== offset)) throw new Error('Sökningen har ändrats. Sök från början.');
-      await this.chat.files.ready();
-      let archiveVersion: number | string;
-      try { archiveVersion = lstatSync(this.archiveDir).mtimeMs; } catch { archiveVersion = 'unavailable'; }
-      const version = hash(JSON.stringify({ items: workspace.items.map(item => [item.id, item.revision]), cases: workspace.cases?.map(record => [record.id, record.revision]), conversations: this.chat.conversations.conversations.map(record => [record.id, record.updatedAt, record.messages.map(message => message.id)]), archiveVersion }));
+      if (offset && (this.searchView?.query !== query || this.searchView.scope !== scope || this.searchView.nextOffset !== offset)) throw new Error('Sökningen har ändrats. Sök från början.');
+      let archiveVersion: number | string | undefined;
+      if (!scope) {
+        await this.chat.files.ready();
+        try { archiveVersion = lstatSync(this.archiveDir).mtimeMs; } catch { archiveVersion = 'unavailable'; }
+      }
+      const conversations = this.chat.conversations.conversations.map(record => [record.id, record.updatedAt, record.messages.map(message => message.id)]);
+      const version = hash(JSON.stringify(scope ? { conversations, scope } : { items: workspace.items.map(item => [item.id, item.revision]), cases: workspace.cases?.map(record => [record.id, record.revision]), conversations, archiveVersion }));
       if (offset && this.searchVersion !== version) throw new Error('Sparade källor har ändrats. Sök från början så att inget hoppas över.');
       this.searchVersion = version;
-      this.searchView = await searchAssistantDocuments(query, this.searchDocuments(), offset);
+      this.searchView = await searchAssistantDocuments(query, this.searchDocuments(scope === 'chat'), offset);
+      if (scope) this.searchView.scope = scope;
       if (this.chat.conversations.unavailable) this.searchView.warnings.push('Samtalen kunde inte läsas. Sökningen är ofullständig.');
-      if (this.chat.files.unavailable) this.searchView.warnings.push('Bilagornas index kunde inte läsas. Sökningen är ofullständig.');
+      if (!scope && this.chat.files.unavailable) this.searchView.warnings.push('Bilagornas index kunde inte läsas. Sökningen är ofullständig.');
       return;
     }
     if (input.action === 'assistant-search-open') {
@@ -877,8 +905,19 @@ export class AssistantController {
     if (input.action === 'chat-confirm') { await this.chat.confirmCard(input.cardId, windowId); return; }
     if (input.action === 'chat-compare-watch') { await this.chat.compareWatch({ conversationId: input.conversationId, messageId: uuidSchema.parse(input.messageId), row: z.coerce.number().int().min(0).max(7).parse(input.row) }); return; }
     if (input.action === 'chat-sender-lookup') { await this.senderLookup(input, windowId); return; }
+    if (['watch-selection', 'watch-trial', 'watch-schedule', 'watch-quiet'].includes(input.action)) {
+      if (input.draft) this.rejectSavedKey(input.draft);
+      await assistantWatchCommand(input, this.watches, this.clock(), assistantChatModel(this.watchAgent()), this.chat.conversations.selected.messages,
+        intent => this.validateWatch(intent), trial => this.runWatch(trial.id, trial));
+      return;
+    }
     if (['watch-run', 'watch-pause', 'watch-delete'].includes(input.action)) { await this.watchAction(input); return; }
-    if (input.action === 'watch-notify') { workspace.settings.watchNotifications = z.enum(['true', 'false']).parse(input.enabled) === 'true'; await this.persist(); return; }
+    if (input.action === 'watch-notify') {
+      workspace.settings.watchNotifications = z.enum(['true', 'false']).parse(input.enabled) === 'true';
+      await this.persist();
+      if (!workspace.settings.watchNotifications) await this.watches.clearNotices();
+      return;
+    }
     if (input.action?.startsWith('routine-')) { await this.routineAction(input, windowId); return; }
     if (input.action === 'profile-save') {
       const values: Record<string, unknown> = {};
@@ -1116,6 +1155,7 @@ export class AssistantController {
       await this.start("send", "", undefined, approval, { windowId }); return;
     }
     if (input.action === "draft") {
+      if (!item.draftEdited && item.draft) item.originalDraft = item.draft;
       item.draft = z.string().max(12000).parse(input.body); item.draftEdited = true; item.revision++; item.updatedAt = now();
     } else if (input.action === "dismiss") {
       item.status = "dismissed"; item.revision++; item.updatedAt = now();
@@ -1166,10 +1206,40 @@ export class AssistantController {
    * day; a watch also needs the web on. A task routine waits while a mail task
    * or a self-test runs, and is then tried again at a later check the same day.
    */
+  private async checkDaily() {
+    const data = this.state.daily;
+    if (!data) return;
+    const stamp = this.clock(), workspace = this.state.workspace;
+    if (data.retentionDays && !this.taskBusy() && (!data.lastCleanup || stamp.getTime()-Date.parse(data.lastCleanup)>=86400000)) {
+      const cutoff = new Date(stamp.getTime()-data.retentionDays*86400000).toISOString();
+      const expired = workspace.history.filter(run => run.updatedAt<cutoff && run.status==='review' && !run.canContinue && run.externalEffect!=='possible' && run.coverage.every(c=>c.status==='checked'));
+      const ids = new Set(expired.map(r=>r.id));
+      workspace.history = workspace.history.filter(run=>!ids.has(run.id));
+      const reviewCount = this.state.reviews?.length;
+      this.state.reviews = this.state.reviews?.filter(r=>r.reviewedAt>=cutoff);
+      try {
+        await this.chat.pruneBefore(cutoff);
+        delete data.cleanupError;
+      } catch { data.cleanupError=true; }
+      this.searchView=undefined; this.searchAttachment=undefined; this.searchFocus=undefined;
+      data.lastCleanup=stamp.toISOString();
+      await this.persist();
+      if (expired.length || reviewCount !== this.state.reviews?.length) {
+        this.dropScans(ids);
+        await this.store.save('state',this.state);
+      }
+    }
+    const ids = dailyPulse(data, this.daily(), stamp, workspace.settings.timezone);
+    if (!ids.length) return;
+    const attention = workspace.attention;
+    this.pendingNotice = { id:hash(JSON.stringify(ids)), count:Math.min(100,(attention?.count ?? 0)+ids.length), critical:attention?.critical ?? 0, desktop:true };
+    await this.persist();
+  }
   private async checkBackground() {
     const stamp = this.clock(), settings = this.state.workspace.settings;
     if (stamp.getTime() - this.backgroundCheckedAt < ASSISTANT_WATCH_CHECK_MS) return;
     this.backgroundCheckedAt = stamp.getTime();
+    await this.watches.flushNotices(stamp, settings.timezone, settings.watchNotifications !== false, this.state.workspace.attention, this.effects.notice);
     if (this.watchRun || this.routineRun || this.closed) return;
     const routine = this.routines.unavailable ? undefined : this.dueRoutines(stamp, settings.timezone).find(entry => entry.kind === 'chat' || !this.taskBusy());
     if (routine) { await this.runRoutine(routine.id, true).catch(() => { /* The result on the routine explains a failed start. */ }); return; }
@@ -1185,42 +1255,44 @@ export class AssistantController {
     return [...this.routines.due(new Date(began), timezone).filter(routine => !due.some(entry => entry.id === routine.id)), ...due];
   }
   private taskBusy(): boolean { return !!this.testing || ['running', 'waiting'].includes(this.state.workspace.current?.status ?? ''); }
-  private async runWatch(id: string) {
+  private async runWatch(id: string, trial?: AssistantWatch) {
     const settings = this.state.workspace.settings, stamp = this.clock();
     if (!assistantWebEnabled(settings.web)) throw new Error(`${ASSISTANT_WATCH_WEB_OFF}. ${WEB_FOR_WATCHES}`);
     if (this.watchRun) throw new Error('En bevakning körs redan. Vänta tills den är klar.');
     if (this.routineRun) throw new Error('En rutin körs just nu. Bevakningen kan köras när den är klar.');
     // Reserved before launch: a restart or a second timer pulse never runs it twice.
-    const watch = await this.watches.update(id, entry => { entry.lastRunAt = stamp.toISOString(); });
-    const run = { watchId: id, runId: randomUUID() };
+    const watch = trial ?? await this.watches.update(id, entry => { entry.lastRunAt = stamp.toISOString(); });
+    const agent = this.watchAgent(), previous = assistantWatchPrevious(watch);
+    const run = { watchId: id, runId: randomUUID(), model: assistantChatModel(agent) };
     this.watchRun = run;
+    if (trial) this.watches.startTrial(trial, run.model, stamp);
     // The result is judged in the controller queue, after any pulse that came before the report:
     // a pulse about a lost browser can wait there behind other work while the run reports.
     const report = (outcome: (connected: boolean) => Omit<AssistantWatchResult, 'at'>, activity: string[] = []) => this.serialized(async () => {
       if (this.watchRun !== run) return;
       this.watchRun = undefined;
-      await this.watchResult(watch, outcome(this.connectedSince(stamp.getTime())), activity);
+      await this.watchResult(watch, run.model, outcome(this.connectedSince(stamp.getTime())), activity);
     });
     const refused = async () => { throw new Error('En bevakning läser bara webben.'); };
     try {
       await this.watchExecutor.start({
         run: { id: run.runId, task: 'custom', label: `Bevakning: ${watch.title}`.slice(0, 120), instructions: '', status: 'running', message: 'Bevakningen körs…', summary: '', startedAt: stamp.toISOString(), updatedAt: stamp.toISOString(), coverage: [] },
-        settings: { accounts: [], lookbackDays: 7, followupDays: 7, timezone: settings.timezone, tone: '', autoAcknowledgements: false, acknowledgementRecipients: [], acknowledgementBody: '', agent: this.watchAgent(), web: { ...assistantWebAccess(settings.web) } },
+        settings: { accounts: [], lookbackDays: 7, followupDays: 7, timezone: settings.timezone, tone: '', autoAcknowledgements: false, acknowledgementRecipients: [], acknowledgementBody: '', agent, web: trial || watch.selection ? { level: 'read', login: false } : assistantWebAccess(settings.web) },
         lastChecks: {}, items: [], answers: [], localVerifications: structuredClone(this.localVerifications),
-        watch: { id: watch.id, title: watch.title, target: watch.target, condition: watch.condition, ...(watch.lastResult ? { previous: watch.lastResult } : {}) },
+        watch: { id: watch.id, title: watch.title, target: watch.target, condition: watch.condition, ...(watch.selection ? { selection: watch.selection } : {}), ...(previous ? { previous } : {}) },
       }, {
         update: async () => {}, activity: async () => {}, webActivity: async () => {},
         question: refused, finish: refused, sendIntent: refused, sent: refused, checkpoint: refused, help: refused,
         // A report the run itself marked unreadable is a failed run, with the model's own explanation;
         // a run in which no call read the target is unreadable whatever the model said. A tool
         // timeout is the run's own failure only if the browser stayed connected the whole run.
-        watchReport: result => report(connected => assistantWatchOutcome(result, watch.target, connected), result.activity),
+        watchReport: result => report(connected => assistantWatchOutcome(result, watch.target, connected, watch), result.activity),
         exit: (error, failure, detail) => report(connected => ({ changed: false, summary: error || 'Bevakningen avslutades utan ett resultat.', status: 'failed', failure: assistantRunFailure(failure ?? 'run', detail?.timedOut, connected) })),
       });
     } catch (error) {
       // Still inside the controller queue: record the failed start directly. A
       // model that could not start never counts toward the automatic pause.
-      if (this.watchRun === run) { this.watchRun = undefined; await this.watchResult(watch, { changed: false, status: 'failed', failure: 'unavailable', summary: error instanceof Error ? error.message : 'Bevakningen kunde inte startas.' }, []); }
+      if (this.watchRun === run) { this.watchRun = undefined; await this.watchResult(watch, run.model, { changed: false, status: 'failed', failure: 'unavailable', summary: error instanceof Error ? error.message : 'Bevakningen kunde inte startas.' }, []); }
       throw error;
     }
   }
@@ -1230,27 +1302,31 @@ export class AssistantController {
     if (!run) return;
     this.watchRun = undefined;
     await this.watchExecutor.stop();
+    if (this.watches.finishTrial(run.watchId, { at: this.clock().toISOString(), status: 'failed', changed: false, summary: 'Provkörningen stoppades eftersom webbåtkomsten ändrades.', failure: 'stopped' })) return;
     const watch = this.watches.find(run.watchId);
-    if (watch) await this.watchResult(watch, { changed: false, status: 'failed', failure: 'stopped', summary: reason }, []);
+    if (watch) await this.watchResult(watch, run.model, { changed: false, status: 'failed', failure: 'stopped', summary: reason }, []);
   }
-  private async watchResult(watch: AssistantWatch, result: Omit<AssistantWatchResult, 'at'>, activity: string[]) {
+  private async watchResult(watch: AssistantWatch, model: string, result: Omit<AssistantWatchResult, 'at'>, activity: string[]) {
     const at = this.clock().toISOString(), saved: AssistantWatchResult = { ...result, summary: result.summary.slice(0, 2000), at };
+    if (this.watches.finishTrial(watch.id, saved)) return;
     let paused = false;
     try { await this.watches.update(watch.id, entry => { paused = assistantWatchRecord(entry, saved); }); } catch { /* Removed meanwhile: the conversation still gets the result. */ }
     const status = result.status === 'failed' ? 'Kunde inte köras' : result.changed ? 'Ändring' : 'Ingen ändring';
     const web = assistantWebActivityLines(activity);
     // The summary comes from a model reading untrusted pages: an assistant message, never system text.
     const value = saved.value ? `\nVärde: ${new Intl.NumberFormat('sv-SE', { maximumFractionDigits: 2 }).format(saved.value.amount)} ${saved.value.unit}` : '';
-    try { await this.chat.conversations.postWatch({ id: randomUUID(), role: 'assistant', model: assistantChatModel(this.watchAgent()), text: `Bevakning: ${watch.title}\nStatus: ${status}\n${saved.summary}${value}`.slice(0, 16000), status: 'complete', createdAt: at, ...(web.length ? { webActivity: web } : {}) }); }
+    try { await this.chat.conversations.postWatch({ id: randomUUID(), role: 'assistant', model, text: `Bevakning: ${watch.title}\nStatus: ${status}\n${saved.summary}${value}`.slice(0, 16000), status: 'complete', createdAt: at, ...(web.length ? { webActivity: web } : {}) }); }
     catch { /* The result stays on the watch itself. */ }
     if (paused) {
       // Tabai's own words, after the run's: system text, never a model summary.
       try { await this.chat.conversations.postWatch({ id: randomUUID(), role: 'system', text: `Bevakningen ”${watch.title}” pausades efter ${ASSISTANT_WATCH_FAILURE_LIMIT} misslyckade körningar i rad. Slå på den igen i listan Bevakningar när sidan går att läsa.`.slice(0, 16000), status: 'complete', createdAt: at }); }
       catch { /* The list shows the pause on the watch itself. */ }
-      this.watchNotice(watch, at, 'paused');
+      await this.watchNotice(watch, at, 'paused');
       return;
     }
-    if (result.status === 'ok' && result.changed) this.watchNotice(watch, at, 'hit');
+    const price = this.state.daily?.rules.some(rule=>rule.kind==='price' && rule.enabled) &&
+      this.daily().rows.some(row=>row.kind==='watch' && row.id===watch.id && row.at===at && row.notice==='price');
+    if (result.status === 'ok' && (result.changed || price)) await this.watchNotice(watch, at, 'hit');
   }
   /**
    * Counts and a fixed watch text only: a hit or an automatic pause is one more
@@ -1258,9 +1334,8 @@ export class AssistantController {
    * the desktop notice off.
    */
   private watchNotice(watch: AssistantWatch, at: string, event: 'hit' | 'paused') {
-    const attention = this.state.workspace.attention;
-    try { this.effects.notice?.({ id: hash(`${event === 'hit' ? 'watch' : 'watch-paused'}\0${watch.id}\0${at}`), count: Math.min(100, (attention?.count ?? 0) + 1), critical: attention?.critical ?? 0, desktop: this.state.workspace.settings.watchNotifications !== false, kind: 'watch', ...(event === 'paused' ? { watchEvent: 'paused' as const } : {}) }); }
-    catch { /* The next broker poll refreshes the badge. */ }
+    const { settings, attention } = this.state.workspace;
+    return this.watches.notice(watch.id, at, event, settings.timezone, settings.watchNotifications !== false, attention, this.effects.notice);
   }
 
   private async routineAction(input: Record<string, string>, windowId?: number) {
@@ -1288,6 +1363,7 @@ export class AssistantController {
   private async deleteRoutine(id: string) {
     if (this.routineRun?.routineId === id) await this.stopRoutine('Rutinen togs bort under körningen.');
     await this.routines.remove(id);
+    if (this.taskRoutine?.routineId === id) this.taskRoutine = undefined;
   }
   /**
    * One routine run, reserved before it starts so that a restart or a second
@@ -1304,7 +1380,7 @@ export class AssistantController {
     if (saved.kind === 'task' && this.taskBusy()) throw new Error('Ett uppdrag eller självtest pågår. Rutinen kan köras när det är klart.');
     const routine = await this.routines.update(id, entry => { entry.lastRunAt = stamp.toISOString(); });
     if (routine.kind === 'task') {
-      // The run is the start: the task then runs on its own, in Mejl.
+      // The schedule is reserved. The mail executor determines the outcome.
       const shortcut = routine.task === 'shortcut' ? workspace.shortcuts.find(entry => entry.id === routine.shortcutId) : undefined;
       if (routine.task === 'shortcut' && !shortcut) { await this.routineResult(routine, { status: 'failed', failure: 'run', summary: 'Snabbknappen som rutinen startar finns inte längre. Välj en annan under Inställningar → Rutiner.' }); throw new Error('Snabbknappen som rutinen startar finns inte längre.'); }
       if (!settings.accounts.some(account => account.enabled)) { await this.routineResult(routine, { status: 'failed', failure: 'unavailable', summary: ACCOUNT_FOR_ROUTINES }); throw new Error(ACCOUNT_FOR_ROUTINES); }
@@ -1314,11 +1390,13 @@ export class AssistantController {
       catch (error) { await this.routineResult(routine, { status: 'failed', failure: 'unavailable', summary: error instanceof Error ? error.message : 'Uppdraget kunde inte startas.' }); throw error; }
       const started = workspace.current!;
       // A model that could not start leaves its task failed at once; that is not the routine's own failure.
-      const result: Omit<AssistantRoutineResult, 'at'> = started.status === 'failed' ? { status: 'failed', failure: 'unavailable', summary: started.message, taskId: started.id }
-        : { status: 'ok', summary: 'Uppdraget har startat. Resultatet visas i Mejl.', taskId: started.id };
+      if (started.status === 'failed') {
+        await this.routineResult(routine, { status: 'failed', failure: 'unavailable', summary: started.message, taskId: started.id });
+        return;
+      }
+      this.taskRoutine = { routineId: routine.id, runId: started.id, startedAt: stamp.getTime() };
       try { await this.chat.conversations.postRoutine({ id: randomUUID(), role: 'system', text: `Startat: ${started.label}`.slice(0, 16000), status: 'complete', createdAt: this.clock().toISOString(), task: { id: started.id, label: started.label.slice(0, 120), model: assistantChatModel(settings.agent) } }); }
       catch { /* The task is in Mejl either way; it is never started again. */ }
-      await this.routineResult(routine, result);
       return;
     }
     const run = { routineId: id, runId: randomUUID() };
@@ -1348,11 +1426,22 @@ export class AssistantController {
     const routine = this.routines.find(run.routineId);
     if (routine) await this.routineResult(routine, { status: 'failed', failure: 'stopped', summary: reason });
   }
+  private async finishTaskRoutine(run: AssistantRun, failure?: AssistantRoutineResult['failure']) {
+    const active = this.taskRoutine;
+    if (!active || active.runId !== run.id) return;
+    this.taskRoutine = undefined;
+    const routine = this.routines.find(active.routineId);
+    if (!routine) return;
+    failure ??= active.failure;
+    await this.routineResult(routine, failure
+      ? { status: 'failed', failure, taskId: run.id, summary: failure === 'stopped' ? 'Uppdraget stoppades.' : 'Uppdraget kunde inte slutföras. Se Mejl.' }
+      : { status: 'ok', taskId: run.id, summary: 'Uppdraget är klart. Resultatet visas i Mejl.' });
+  }
   private async routineResult(routine: AssistantRoutine, result: Omit<AssistantRoutineResult, 'at'>) {
     const at = this.clock().toISOString();
     let paused = false;
     try { await this.routines.update(routine.id, entry => { paused = assistantRoutineRecord(entry, { ...result, at }); }); } catch { /* Removed meanwhile. */ }
-    if (result.status === 'failed' && routine.kind === 'task') {
+    if (result.status === 'failed' && routine.kind === 'task' && !result.taskId) {
       // A chat routine's own message says why it failed; a task routine that did not start says it here.
       try { await this.chat.conversations.postRoutine({ id: randomUUID(), role: 'system', text: `Rutin: ${routine.title}\nUppdraget kunde inte startas. ${result.summary}`.slice(0, 16000), status: 'complete', createdAt: at }); }
       catch { /* The result stays on the routine itself. */ }
@@ -1363,8 +1452,7 @@ export class AssistantController {
       this.routineNotice(routine, at, 'paused');
       return;
     }
-    // A task routine is done when its task is: see acceptResult.
-    if (result.status === 'ok' && routine.kind === 'chat') this.routineNotice(routine, at, 'done');
+    if (result.status === 'ok') this.routineNotice(routine, at, 'done');
   }
   /** The fixed routine text with the user's own name for it, never its question or answer; its own setting turns the desktop notice off. */
   private routineNotice(routine: Pick<AssistantRoutine, 'id' | 'title'>, at: string, event: 'done' | 'paused') {
@@ -1395,7 +1483,12 @@ export class AssistantController {
     };
     const task = { id: test.id, done: Promise.resolve() };
     this.testing = task;
-    task.done = Promise.resolve().then(() => this.executor.testAccount!(structuredClone(account), windowId, test, publish))
+    const record = (value: AssistantMailOpen) => this.serialized(async () => {
+      if (this.closed || this.testing?.id !== test.id || this.state.workspace.accountTests?.find(entry => entry.id === test.id)?.status !== 'running')
+        throw new Error('Självtestet har stoppats. Inget mejl öppnas.');
+      await this.recordMailOpen(value, account.id);
+    });
+    task.done = Promise.resolve().then(() => this.executor.testAccount!(structuredClone(account), windowId, test, publish, record))
       .then(publish)
       .catch(async () => {
         const current = this.state.workspace.accountTests?.find(entry => entry.id === test.id);
@@ -1419,7 +1512,7 @@ export class AssistantController {
     const settings = this.state.workspace.settings;
     return hash(JSON.stringify({ task, instructions, accounts: settings.accounts.filter(account => account.enabled), lookbackDays: settings.lookbackDays, followupDays: settings.followupDays, timezone: settings.timezone }));
   }
-  private async start(task: AssistantRun["task"], instructions: string, label?: string, approval?: AssistantSendApproval, scope?: { accountId?: string; threadId?: string; previousRunId?: string; windowId?: number; resume?: AssistantRun; scheduled?: boolean; agent?: AssistantAgentSettings; resumeHelp?: AssistantHelp; learnMail?: boolean; forceLearnMail?: boolean }) {
+  private async start(task: AssistantRun["task"], instructions: string, label?: string, approval?: AssistantSendApproval, scope?: { accountId?: string; threadId?: string; summaryItemId?: string; previousRunId?: string; windowId?: number; resume?: AssistantRun; scheduled?: boolean; agent?: AssistantAgentSettings; resumeHelp?: AssistantHelp; learnMail?: boolean; forceLearnMail?: boolean }) {
     const workspace = this.state.workspace;
     this.assertCanStart(instructions);
     if (scope?.learnMail !== undefined) { workspace.settings.learnMail = scope.learnMail; await this.persist(); }
@@ -1439,6 +1532,7 @@ export class AssistantController {
     let run: AssistantRun = { id: randomUUID(), ...((scope?.agent ?? previous?.agent) ? { agent: scope?.agent ?? previous?.agent } : {}), model: assistantChatModel(scope?.agent ?? previous?.agent ?? workspace.settings.agent), task, label: label ?? labels[task], instructions,
       status: "running", message: "Startar agenten…", summary: "", startedAt: stamp, updatedAt: stamp, learnMail: workspace.settings.learnMail === true,
       ...(scope?.accountId ? { accountId: scope.accountId } : {}), ...(scope?.threadId ? { threadId: scope.threadId } : {}),
+      ...(previous?.summaryItemId || scope?.summaryItemId ? { summaryItemId:previous?.summaryItemId ?? scope?.summaryItemId } : {}),
       scanKey, scanStartedAt: previous?.scanStartedAt || previous?.startedAt || stamp, checkpoints: structuredClone(previous?.checkpoints ?? []),
       ...(!previous ? { externalEffect: 'none' as const } : previous.externalEffect ? { externalEffect: previous.externalEffect } : {}),
       ...(previous ? { resumedFrom: previous.id } : {}), ...(scope?.scheduled ? { scheduled: true } : {}),
@@ -1451,18 +1545,27 @@ export class AssistantController {
     this.refreshAttention(false);
     await this.persist();
     this.dropScans(left);
+    if (this.taskRoutine) {
+      // A reply or a help step continues the pending task. Replacing it is a user stop.
+      if (previous?.id === this.taskRoutine.runId) this.taskRoutine.runId = run.id;
+      else {
+        const replaced = workspace.history.find(entry => entry.id === this.taskRoutine?.runId);
+        if (replaced) await this.finishTaskRoutine(replaced, 'stopped');
+      }
+    }
     try {
       const baseAccounts = workspace.settings.accounts.filter(account => account.enabled && (!scope?.accountId || account.id === scope.accountId) && (!previous || run.coverage.find(entry => entry.accountId === account.id)?.status !== "checked") && !run.helps?.some(help => help.accountId === account.id))
         .sort((a, b) => Number(b.id === scope?.resumeHelp?.accountId) - Number(a.id === scope?.resumeHelp?.accountId));
       const sequential = task === 'check-mail' && !approval && !scope?.threadId && !scope?.accountId && run.coverage.length > 1;
       let position = 0;
       let epoch = 0;
+      let deadlineReached = false;
       const finishQueue = async () => {
         if (run.helps?.length) {
           run.help = run.helps[0]; run.status = 'waiting'; run.message = run.help.message; run.updatedAt = now();
           run.activity = { stage: 'waiting', accountId: run.help.accountId, message: 'Läsbara konton är färdiga. Ett eller flera konton behöver hjälp.', updatedAt: now(), reviewedThreads: run.checkpoints?.length ?? 0 };
           this.refreshAttention(true); await this.persist();
-        } else await this.acceptResult(run, { summary: run.summary || 'Kontonas resultat är sparade. Se status för varje konto.', findings: [], coverage: run.coverage }, scope?.windowId);
+        } else await this.acceptResult(run, { summary: run.summary || 'Kontonas resultat är sparade. Se status för varje konto.', findings: [], coverage: run.coverage }, scope?.windowId, true, !deadlineReached);
       };
       const relevantAnswers = this.state.answers.filter(answer => (scope?.previousRunId && answer.runId === scope.previousRunId)
         || (scope?.accountId && answer.accountId === scope.accountId && (!scope.threadId || answer.threadId === scope.threadId)));
@@ -1505,7 +1608,9 @@ export class AssistantController {
         const executionContext = {
           mailMethods: run.learnMail && task === 'check-mail' && run.externalEffect !== 'possible' ? accounts.map(account => this.mailMethods.select(account, scope?.forceLearnMail)) : undefined,
           run: structuredClone(executionRun),
-          settings: structuredClone({ ...workspace.settings, accounts, agent: scope?.agent ?? previous?.agent ?? workspace.settings.agent }),
+          settings: structuredClone({ ...workspace.settings, accounts,
+            ...(run.summaryItemId ? {web:{level:'off' as const,login:false,fullAccess:false}} : {}),
+            tone: [workspace.settings.tone, ...(this.state.daily?.styles ?? [])].join(' ').slice(0,2000), agent: scope?.agent ?? previous?.agent ?? workspace.settings.agent }),
           lastChecks: { ...workspace.lastChecks },
           items: structuredClone(workspace.items.filter(item => selectedAccount ? item.accountId === selectedAccount.id : !scope?.accountId || item.accountId === scope.accountId)),
           answers: structuredClone(relevantAnswers.filter(answer => !selectedAccount || !answer.accountId || answer.accountId === selectedAccount.id)),
@@ -1513,6 +1618,7 @@ export class AssistantController {
           windowId: scope?.windowId,
           localVerifications: structuredClone(this.localVerifications),
           reviews: structuredClone((this.state.reviews ?? []).filter(review => accounts.some(account => account.id === review.accountId))),
+          mailOpens: structuredClone((this.state.mailOpens ?? []).filter(entry => accounts.some(account => account.id === entry.accountId))),
         };
 
         const saveMethods = async (result: AssistantResult, methods: import('../shared/assistant-mail-methods').AssistantMailMethodReport[] = []) => {
@@ -1526,9 +1632,14 @@ export class AssistantController {
           }
         };
         const callbacks: AssistantExecutionCallbacks = {
+        usage: usage => enqueueCallback(async () => { run.usage = sumAssistantUsage(run.usage, usage); }),
         externalEffect: () => enqueueCallback(async () => {
           run.externalEffect = 'possible'; run.canContinue = false;
           await this.persist();
+        }, true),
+        mailOpen: value => enqueueCallback(async () => {
+          if (!accounts.some(account => account.id === value.accountId)) throw new Error('Mejlet tillhör ett annat konto.');
+          await this.recordMailOpen(value, value.accountId);
         }, true),
         update: (message, coverage) => enqueueCallback(async () => {
           run.message = message.slice(0, 4000); run.updatedAt = now();
@@ -1604,15 +1715,36 @@ export class AssistantController {
           run.message = "Mejltjänsten har bekräftat utskicket."; this.refreshAttention(false); await this.persist();
           if (workspace.settings.autoAcknowledgements) { this.autoSendTimer = setTimeout(() => void this.autoAcknowledge(scope?.windowId), 0); this.autoSendTimer.unref(); }
         }, true),
-        exit: (error, failure) => enqueueCallback(async () => {
+        exit: (error, failure, detail) => enqueueCallback(async () => {
+          const taskRun = this.taskRoutine;
+          if (taskRun?.runId === run.id) {
+            const reason = assistantRunFailure(failure ?? 'run', detail?.timedOut, this.connectedSince(taskRun.startedAt));
+            // Several accounts can fail. The routine counts a run only once, after the last account.
+            if (!taskRun.failure || reason === 'run') taskRun.failure = reason;
+          }
+          const partial = task === 'check-mail' && run.externalEffect !== 'possible' ? detail?.mailCoverage : undefined;
+          if (partial?.length) {
+            deadlineReached = true;
+            for (const coverage of partial) setCoverage(coverage);
+            const summary = `Tidsgränsen nåddes. ${run.checkpoints?.length ?? 0} trådar bedömdes och sparades.`;
+            if (selectedAccount) {
+              run.summary = `${run.summary ? run.summary + '\n\n' : ''}${selectedAccount.label}: ${summary}`.slice(0, 12000);
+              run.updatedAt = now(); await this.persist();
+            } else await this.acceptResult(run, { summary, findings: [], coverage: partial }, scope?.windowId, true, false);
+            accountTerminal = true;
+            return;
+          }
           if (selectedAccount) {
             setCoverage({ accountId: selectedAccount.id, status: 'failed', message: error || 'Kontot kunde inte slutföras. Sparade bedömningar finns kvar.' });
             if (failure === 'unavailable' || failure === 'disconnected') { run.status = 'failed'; run.message = error || 'Agent- eller webbläsarkontakten saknas. Ingen ny kontokontroll startas.'; }
-            run.updatedAt = now(); await this.persist(); accountTerminal = true; return;
+            run.updatedAt = now(); await this.persist();
+            if (run.status === 'failed') await this.finishTaskRoutine(run);
+            accountTerminal = true; return;
           }
           for (const item of workspace.items) if (item.status === "sending") { item.status = "uncertain"; item.revision++; item.sendReceipt = "Utskicket kunde inte bekräftas. Kontrollera Skickat i mejltjänsten. Ingen automatisk omkörning sker."; }
           run.status = "failed"; run.message = error || "Agenten avslutades utan ett verifierat resultat. Kontrollera läget och fortsätt.";
           run.updatedAt = now(); await this.persist();
+          await this.finishTaskRoutine(run);
         }),
         settled: () => enqueueCallback(async () => {
           if (!sequential || !accountTerminal) return;
@@ -1625,6 +1757,7 @@ export class AssistantController {
           if (!selectedAccount) throw error;
           setCoverage({ accountId: selectedAccount.id, status: 'failed', message: 'Agenten kunde inte starta kontosteget. Kontrollera agentanslutningen.' });
           run.status = 'failed'; run.message = 'Agenten kunde inte startas. Sparade kontobedömningar finns kvar.'; run.updatedAt = now(); await this.persist();
+          await this.finishTaskRoutine(run, 'unavailable');
         }
       };
       await launch();
@@ -1638,6 +1771,7 @@ export class AssistantController {
         : "Agenten kunde inte startas. Kontrollera att Codex är installerat och inloggat.";
       if (error instanceof Error && error.message.startsWith("Assistenten arbetar redan")) run.message = error.message;
       await this.persist();
+      await this.finishTaskRoutine(run, 'unavailable');
     }
   }
 
@@ -1660,16 +1794,27 @@ export class AssistantController {
       if (item?.status === "open" && !(before.has(id) && before.get(id) === finding.messageId)) item.opened = true;
     }
   }
+  private async recordMailOpen(value: AssistantMailOpen, accountId: string) {
+    const entry = assistantMailOpenSchema.parse(value);
+    if (entry.accountId !== accountId) throw new Error('Mejlet tillhör ett annat konto.');
+    const previous = this.state.mailOpens ?? [];
+    if (previous.some(item => item.accountId === accountId && item.key === entry.key && item.version === entry.version)) return;
+    const cutoff = new Date(Date.now() - REVIEW_DAYS * 86_400_000).toISOString();
+    let accountCount = 0;
+    this.state.mailOpens = [entry, ...previous].filter(item => item.at >= cutoff && (item.accountId !== accountId || ++accountCount <= REVIEW_ACCOUNT_LIMIT)).slice(0, REVIEW_LIMIT);
+    await this.persist();
+  }
   /** A finding as the thread's item; what the user did with the thread's earlier item carries over. */
   private itemFromFinding(id: string, finding: AssistantFinding, old: AssistantItem | undefined, stamp: string): AssistantItem {
     const preferred = this.state.workspace.settings.preferences?.senderRules.some(rule => rule.accountId === finding.accountId && rule.priority === "high" && rule.email === email(finding.recipient || finding.sender || ""));
     return { ...finding, ...(preferred ? { priority: 1 } : {}), id, revision: (old?.revision ?? -1) + 1,
       status: old?.status === "snoozed" && new Date(old.snoozedUntil!).getTime() > Date.now() ? "snoozed" : "open",
       updatedAt: stamp, ...(old?.snoozedUntil ? { snoozedUntil: old.snoozedUntil } : {}),
-      ...(old?.answer ? { answer: old.answer } : {}),
+      ...(old?.answer && old.messageId === finding.messageId && old.question === finding.question ? { answer: old.answer } : {}),
       ...(old?.opened && old.messageId === finding.messageId ? { opened: true } : {}),
       // User-edited drafts survive rescans of the same thread.
-      ...(old?.draftEdited ? { draft: old.draft, draftEdited: true } : {}),
+      firstSeenAt: old && old.messageId === finding.messageId ? old.firstSeenAt ?? old.updatedAt : stamp,
+      ...(old?.draftEdited ? { draft: old.draft, originalDraft: old.originalDraft, draftEdited: true } : {}),
       // Once a reply has been on its way out in this thread, only the user's own approval sends in
       // it again: every later item of the thread keeps the mark.
       ...(old && everSendLocked(old) ? { sendLocked: true as const } : {}),
@@ -1677,7 +1822,7 @@ export class AssistantController {
       ...(old?.autoAttempt !== undefined && old.messageId === finding.messageId ? { autoAttempt: old.autoAttempt } : {}),
     };
   }
-  private async acceptResult(run: AssistantRun, result: AssistantResult, windowId?: number, final = true) {
+  private async acceptResult(run: AssistantRun, result: AssistantResult, windowId?: number, final = true, acknowledge = true) {
     result = assistantResultSchema.parse(result);
     const workspace = this.state.workspace, stamp = now();
     if (this.runItems?.runId !== run.id) this.runItems = { runId: run.id, ids: new Set() };
@@ -1747,7 +1892,7 @@ export class AssistantController {
       const reported = result.coverage.find(item => item.accountId === expected.accountId);
       return reported ?? (expected.status === "checked" ? expected : { ...expected, status: "partial", message: "Kontot saknar en avslutad kontroll." });
     });
-    for (const coverage of run.coverage) if (coverage.status === "checked" && run.task !== "send") {
+    for (const coverage of run.coverage) if (coverage.status === "checked" && run.task !== "send" && !run.summaryItemId) {
       workspace.lastChecks[`${run.task}:${coverage.accountId}`] = run.scanStartedAt || run.startedAt;
     }
     run.status = "review"; run.summary = result.summary; run.updatedAt = stamp;
@@ -1760,10 +1905,8 @@ export class AssistantController {
     await this.persist();
     this.dropScans(finished);
     await this.recordCounts(run, written);
-    // A task a routine started: the routine is done when its task is.
-    const routine = this.routines.list.find(entry => entry.lastResult?.taskId === run.id);
-    if (routine) this.routineNotice(routine, stamp, 'done');
-    if (workspace.settings.autoAcknowledgements && run.task === "check-mail") {
+    await this.finishTaskRoutine(run);
+    if (acknowledge && workspace.settings.autoAcknowledgements && run.task === "check-mail") {
       this.autoSendTimer = setTimeout(() => void this.autoAcknowledge(windowId), 0);
       this.autoSendTimer.unref();
     }
@@ -1968,3 +2111,5 @@ export class AssistantController {
     await this.executor.close(); await this.testing?.done; await this.queue; await this.ready;
   }
 }
+
+export { stateSchema as assistantStateSchema };

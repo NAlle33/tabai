@@ -3,12 +3,13 @@ import { join } from 'node:path';
 import * as z from 'zod';
 import { dateTimeSchema, uuidSchema } from '../shared/stable-schemas';
 import { RecipeStore } from './recipe-store';
-import { assistantChatContextSchema, assistantChatMessageSchema, assistantChatModuleTargetSchema, type AssistantChatContext } from '../shared/assistant-chat';
+import { assistantBranchMessage, assistantChatContextSchema, assistantChatMessageSchema, assistantChatModuleTargetSchema, type AssistantChatContext } from '../shared/assistant-chat';
 import { assistantMemorySchema, type AssistantMemory } from '../shared/assistant-services';
 
 const legacySchema = z.object({ version: z.literal(1), id: uuidSchema, messages: z.array(assistantChatMessageSchema).max(100) }).strict();
 const conversationSchema = z.object({
   id: uuidSchema, title: z.string().trim().min(1).max(120), createdAt: dateTimeSchema, updatedAt: dateTimeSchema,
+  pinned: z.boolean().optional(),
   context: assistantChatContextSchema.optional(), moduleTarget: assistantChatModuleTargetSchema.optional(), messages: z.array(assistantChatMessageSchema).max(100),
 }).strict();
 const stateSchema = z.object({
@@ -27,6 +28,22 @@ export type AssistantConversation = z.infer<typeof conversationSchema>;
 /** The most one stored conversation may hold; a change past it is refused. */
 export const ASSISTANT_CONVERSATION_BYTES = 400_000;
 export const assistantConversationBytes = (conversation: AssistantConversation): number => Buffer.byteLength(JSON.stringify(conversation));
+type LogMessage = AssistantConversation['messages'][number];
+/** Background logs give way oldest first. Never evict the new result or another turn still writing its answer. */
+function trimLog(log: AssistantConversation, keep: LogMessage, limit: number): void {
+  let bytes = assistantConversationBytes(log);
+  while (log.messages.length > limit || bytes > ASSISTANT_CONVERSATION_BYTES) {
+    const index = log.messages.findIndex(entry => entry !== keep && entry.status !== 'pending' && entry.card?.status !== 'applying');
+    if (index < 0) break; // The ordinary store limits still reject a log that cannot fit.
+    const [removed] = log.messages.splice(index, 1);
+    bytes -= Buffer.byteLength(JSON.stringify(removed)) + 1; // The adjacent comma, since keep remains.
+  }
+}
+function appendLog(log: AssistantConversation, message: LogMessage): void {
+  log.messages.push(message);
+  log.updatedAt = stamp();
+  trimLog(log, message, 90);
+}
 const stamp = () => new Date().toISOString();
 const fresh = (title = 'Nytt samtal', context?: AssistantChatContext): AssistantConversation => {
   const now = stamp();
@@ -129,6 +146,31 @@ export class AssistantConversations {
     const parsed = z.string().trim().min(1).max(120).parse(title);
     await this.edit(id, conversation => { conversation.title = parsed; });
   }
+  async pin(id: string, pinned: boolean): Promise<void> {
+    // Pinning changes order, never the date of the last conversation or a search cursor.
+    await this.change(state => {
+      const conversation = state.conversations.find(entry => entry.id === id);
+      if (!conversation) throw new Error('Samtalet finns inte längre.');
+      if (pinned) conversation.pinned = true; else delete conversation.pinned;
+    });
+  }
+  /** A branch has its own identity. Copy a transcript, never actionable state or module dialogue. */
+  async branch(id: string, messageId: string): Promise<void> {
+    await this.change(state => {
+      const source = state.conversations.find(entry => entry.id === id);
+      if (!source || state.selected !== id) throw new Error('Samtalet har ändrats. Öppna det igen.');
+      const last = source.messages.findIndex(entry => entry.id === messageId);
+      if (last < 0 || !assistantBranchMessage(source.messages[last])) throw new Error('Välj ett tidigare meddelande i chatten.');
+      if (state.conversations.length >= 100) throw new Error('Samtalsarkivet är fullt. Radera ett äldre samtal först.');
+      const branch = fresh(`Gren av ${source.title}`.slice(0, 120));
+      branch.messages = source.messages.slice(0, last + 1).filter(assistantBranchMessage).map(entry => ({
+        id: randomUUID(), role: entry.role, text: entry.text || (entry.files?.length ? '[Bilaga i ursprungssamtalet]' : ''),
+        createdAt: entry.createdAt, status: entry.status, ...(entry.model ? { model: entry.model } : {}),
+      }));
+      state.conversations.push(branch);
+      state.selected = branch.id;
+    });
+  }
   async clear(id: string): Promise<void> {
     await this.change(state => {
       const conversation = state.conversations.find(entry => entry.id === id);
@@ -177,6 +219,25 @@ export class AssistantConversations {
   async postRoutine(message: AssistantConversation['messages'][number]): Promise<string> {
     return this.postLog('routineConversationId', 'Rutiner', 'Samtalsarkivet är fullt. Radera ett äldre samtal så att rutinerna kan rapportera.', message);
   }
+  /** A delayed activity update belongs only to the original pending turn. Never recreate a removed log. */
+  async postRoutineActivity(id: string, replyId: string, message: LogMessage): Promise<void> {
+    await this.change(state => {
+      const log = state.conversations.find(entry => entry.id === id);
+      if (log?.messages.some(entry => entry.id === replyId && entry.status === 'pending')) appendLog(log, message);
+    });
+  }
+  /** Confirm only a pending reply that the store actually replaced. The log may have been cleared. */
+  async finishRoutine(id: string, replyId: string, result: Pick<LogMessage, 'text' | 'usage' | 'elapsedMs'> & { status: Exclude<LogMessage['status'], 'pending'> }): Promise<boolean> {
+    let replaced = false;
+    await this.edit(id, log => {
+      const reply = log.messages.find(entry => entry.id === replyId);
+      if (reply?.status !== 'pending') return;
+      Object.assign(reply, result);
+      trimLog(log, reply, 100);
+      replaced = true;
+    });
+    return replaced;
+  }
   private async postLog(key: 'watchConversationId' | 'routineConversationId', title: string, full: string, message: AssistantConversation['messages'][number]): Promise<string> {
     let id = '';
     await this.change(state => {
@@ -187,15 +248,11 @@ export class AssistantConversations {
         state.conversations.push(conversation);
         state[key] = conversation.id;
       }
-      const pending = conversation.messages.filter(entry => entry.status === 'pending').length;
-      while (conversation.messages.length >= 90 && conversation.messages.length > pending) {
-        const index = conversation.messages.findIndex(entry => entry.status !== 'pending');
-        conversation.messages.splice(index, 1);
-      }
-      conversation.messages.push(message);
-      conversation.updatedAt = stamp();
+      appendLog(conversation, message);
       id = conversation.id;
     });
     return id;
   }
 }
+
+export { stateSchema as conversationStateSchema, legacySchema as legacyChatSchema };

@@ -169,6 +169,25 @@ try {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport); await client.connect(clientTransport);
     try {
+      const contextExecutor = new AssistantExecutor(directory, dataDir);
+      try {
+        const contextFor = chat => contextExecutor.dispatch({ context: { chat, settings: { timezone: 'Europe/Stockholm' } }, webGeneration: 0 }, 'workflow_context', {});
+        const fullChat = { web: { fullAccess: true } };
+        const context = await contextFor(fullChat);
+        const catalogue = (await client.listTools()).tools;
+        const names = ['tabs_context_mcp', 'navigate', 'read_page'];
+        const expected = names.map(name => {
+          const { description, inputSchema } = catalogue.find(tool => tool.name === name);
+          return { name, description, inputSchema };
+        });
+        assert.deepEqual(context.browserStart.tools, expected, 'the initial chat context carries the public schemas');
+        for (const chat of [{ web: { fullAccess: false } }, { ...fullChat, routine: {} }, { ...fullChat, continuation: true }, { ...fullChat, lookup: true }]) {
+          assert.equal((await contextFor(chat)).browserStart, undefined);
+        }
+        assert.deepEqual(bridged, [], 'reading the context performs no browser action');
+      } finally {
+        await contextExecutor.close();
+      }
       const full = new AssistantMcpBrowser({ listTools: () => client.listTools(), callRaw: (name, args) => client.callTool({ name, arguments: args }), close: async () => {} });
       await client.callTool({ name: 'recipe_save', arguments: { name: 'two-part', parameters: { dir: { type: 'string' }, name: { type: 'string' } },
         actions: [{ tool: 'file_upload', args: { tabId: 1, ref: 'ref_1', paths: ['{{dir}}{{name}}'] } }] } });
@@ -224,6 +243,10 @@ try {
     await assert.rejects(mail.dispatch(run, 'mcp_browser_call', { name: 'javascript_tool', arguments: {} }), /ambiguous timeout/);
     assert.deepEqual(events.slice(-2), ['persist', 'ambiguous dispatch']);
     assert.equal(events.filter(event => event === 'ambiguous dispatch').length, 1, 'an ambiguous effect is dispatched once');
+    run.context.run.task = 'check-mail';
+    await assert.rejects(mail.dispatch(run, 'mcp_browser_tools', {}), /verifierade läsverktyg/);
+    await assert.rejects(mail.dispatch(run, 'mcp_browser_call', { name: 'read_page', arguments: {} }), /verifierade läsverktyg/);
+    assert.equal(events.length, 4, 'check-mail cannot enter the raw browser catalogue or record a possible effect');
     await mail.close();
   }
   {

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as z from 'zod';
-import { uuidSchema } from '../shared/stable-schemas';
+import { dateTimeSchema, uuidSchema } from '../shared/stable-schemas';
 import { AssistantExecutor, type AssistantExecutionContext } from './assistant-agent';
 import { ASSISTANT_CONVERSATION_BYTES, AssistantConversations, assistantConversationBytes, validateAssistantMemory, type AssistantConversation } from './assistant-conversations';
 import { AssistantFiles } from './assistant-files';
@@ -21,7 +21,7 @@ import { assistantProfileValues } from './assistant-profile';
 import { moduleViewSchema, type ModuleView } from '../shared/personal-modules';
 
 type ChatUsage = NonNullable<AssistantChatMessage['usage']>;
-type Turn = { id: string; conversation: string; replyId: string; agent: AssistantAgentSettings; windowId?: number; moduleReplies: Set<string>;
+type Turn = { id: string; conversation: string; replyId: string; agent: AssistantAgentSettings; windowId?: number; moduleReplies: Set<string>; started: number;
   /** A routine's turn, by the routine's title; its reply carries the title as a heading. */
   routine?: string; continuing?: boolean;
   /** The turn's usage so far, kept in memory and saved with its reply. */
@@ -45,6 +45,8 @@ export type ChatBridge = {
   validateIntent?(intent: AssistantChatIntent): void;
   webAccess?(): AssistantWebAccess | undefined;
   validateFileText?(text: string): void;
+  /** An explicit request from the composer only. Never called by a model, file, routine or continuation. */
+  dailyCommand?(text: string): Promise<string | undefined>;
   /** The user's own form details for chat_profile; absent or empty means none are saved. */
   profile?(): unknown;
   /** The model watches run with, shown on a watch card. */
@@ -77,9 +79,28 @@ const roomForTurn = (conversation: AssistantConversation, text: string) => conve
   && assistantConversationBytes(conversation) + Buffer.byteLength(text) + TURN_BYTES <= ASSISTANT_CONVERSATION_BYTES;
 const RUN_NOT_OPEN = 'Ärendet är inte öppet just nu. Öppna det på kortet och tryck Chatta om ärendet.';
 /** Each usage event adds to the turn's total in memory; the store is written once, with the reply. */
-function addUsage(turn: Turn, usage: ChatUsage): void {
-  const total = turn.usage, costEur = usage.costEur === undefined ? total?.costEur : (total?.costEur ?? 0) + usage.costEur;
-  turn.usage = { inputTokens: (total?.inputTokens ?? 0) + usage.inputTokens, outputTokens: (total?.outputTokens ?? 0) + usage.outputTokens, ...(costEur === undefined ? {} : { costEur }) };
+export function sumAssistantUsage(total: ChatUsage | undefined, usage: ChatUsage): ChatUsage {
+  // A partial price must never look like the cost of the whole turn.
+  const costEur = usage.costEur === undefined || total && total.costEur === undefined ? undefined : (total?.costEur ?? 0) + usage.costEur;
+  return { inputTokens: (total?.inputTokens ?? 0) + usage.inputTokens, outputTokens: (total?.outputTokens ?? 0) + usage.outputTokens, ...(costEur === undefined ? {} : { costEur }) };
+}
+const elapsed = (turn: Turn) => Math.round(performance.now() - turn.started);
+
+/** Totals over stored results only. Copied branch messages do not represent another invocation. */
+function modelTotals(conversations: readonly AssistantConversation[]) {
+  const rows = new Map<string, NonNullable<AssistantChatView['modelTotals']>[number]>();
+  for (const conversation of conversations) for (const message of conversation.messages) {
+    const model = message.task?.model ?? message.model;
+    if (!model || message.status === 'pending' || message.task?.status === 'running' || message.task?.status === 'waiting'
+      || (message.elapsedMs === undefined && message.usage?.costEur === undefined)) continue;
+    const kind = message.task ? 'task' : 'chat', key = `${kind}:${model}`;
+    const row = rows.get(key) ?? { kind, model, count: 0, timed: 0, elapsedMs: 0, priced: 0, costEur: 0 };
+    row.count++;
+    if (message.elapsedMs !== undefined) { row.timed++; row.elapsedMs += message.elapsedMs; }
+    if (message.usage?.costEur !== undefined) { row.priced++; row.costEur += message.usage.costEur; }
+    rows.set(key, row);
+  }
+  return [...rows.values()].slice(0, 100);
 }
 
 function intentTitle(intent: AssistantChatIntent, watch?: AssistantWatch): string {
@@ -269,6 +290,41 @@ export class AssistantChat {
     this.files = new AssistantFiles(root, dataDir, bridge.validateFileText);
     this.executor = executor ?? new AssistantExecutor(root, dataDir);
   }
+  /** Private panel actions only. The model's file tool still sees just the sent files in its own conversation. */
+  async manage(input: Record<string, string>): Promise<boolean> {
+    switch (input.action) {
+      case 'chat-pin':
+        await this.conversations.pin(uuidSchema.parse(input.conversationId), z.enum(['true', 'false']).parse(input.pinned) === 'true');
+        break;
+      case 'chat-branch':
+        await this.conversations.branch(uuidSchema.parse(input.conversationId), uuidSchema.parse(input.messageId));
+        break;
+      case 'chat-library-start':
+        if (input.source !== undefined) throw new Error('Välj en egen fil till biblioteket.');
+        await this.files.start('library', { id: input.fileId, name: z.string().min(1).max(255).parse(input.name), size: Number(input.size) }, new Set());
+        break;
+      case 'chat-file-chunk':
+        if (input.library !== 'true') return false;
+        await this.files.append('library', uuidSchema.parse(input.fileId), Number(input.offset), input.fileChunk);
+        break;
+      case 'chat-library-finish':
+        await this.files.finish('library', uuidSchema.parse(input.fileId));
+        break;
+      case 'chat-library-save':
+      case 'chat-library-attach': {
+        const current = this.conversations.selected;
+        if (this.conversations.unavailable || current.id !== input.conversationId) throw new Error('Samtalet har ändrats. Öppna det igen.');
+        await this.files.copyDocument(input.fileId, current.id, input.action === 'chat-library-save' ? 'save' : 'attach', this.attachedFiles(current));
+        break;
+      }
+      case 'chat-library-remove':
+        if (!this.files.library().some(file => file.id === input.fileId)) throw new Error('Dokumentet finns inte längre i biblioteket.');
+        await this.files.remove('library', uuidSchema.parse(input.fileId));
+        break;
+      default: return false;
+    }
+    return true;
+  }
   view(): AssistantChatView {
     const selected = this.conversations.selected;
     const lists = new Map<AssistantSavedListKind, AssistantSavedList>();
@@ -281,7 +337,8 @@ export class AssistantChat {
       busy: !!this.active, activeConversationId: this.active?.conversation,
       model: assistantChatModel(this.bridge.agent()), taskModel: assistantChatModel(this.bridge.taskAgent ? this.bridge.taskAgent() : this.bridge.agent()),
       berget: this.bridge.berget(), memories: this.conversations.memories, query: this.conversations.query,
-      conversations: list.map(conversation => ({ id: conversation.id, title: conversation.title, updatedAt: conversation.updatedAt, count: conversation.messages.length, busy: this.active?.conversation === conversation.id, context: conversation.context })).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+      organize: true, library: this.files.library(), modelTotals: modelTotals(this.conversations.conversations),
+      conversations: list.map(conversation => ({ id: conversation.id, title: conversation.title, updatedAt: conversation.updatedAt, count: conversation.messages.length, busy: this.active?.conversation === conversation.id, context: conversation.context, pinned: conversation.pinned })).sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt.localeCompare(a.updatedAt)),
       ...(this.active?.conversation === selected.id && this.activity ? { activity: this.activity } : {}),
       ...(this.conversations.unavailable ? { unavailable: this.conversations.unavailable } : {}),
       fileDrafts: this.files.drafts(selected.id, this.attachedFiles(selected)), ...(this.files.unavailable ? { fileError: this.files.unavailable } : {}),
@@ -381,6 +438,19 @@ export class AssistantChat {
     // A plain list request never depends on the model remembering every stored row.
     const plainList = !input.continuation && (text.toLocaleLowerCase('sv-SE').match(/\p{L}+/gu) ?? []).every(word => savedListWords.has(word));
     const kinds: AssistantSavedListKind[] = plainList ? [...(/bevakning/i.test(text) ? ['watches' as const] : []), ...(/rutin/i.test(text) ? ['routines' as const] : [])] : [];
+    if (this.bridge.dailyCommand && !kinds.length && !input.continuation && !input.lookup && !files.length && text) {
+      const response = await this.bridge.dailyCommand(text);
+      if (this.conversations.hasMessage(input.id)) return;
+      if (this.active || this.closed || this.conversations.selected.id !== conversation.id) throw new Error('Samtalet har ändrats. Kontrollera det senaste meddelandet.');
+      if (response !== undefined) {
+        await this.conversations.edit(conversation.id, next => {
+          if (next.messages.some(entry => entry.id === input.id)) return;
+          if (!next.messages.length && next.title === 'Nytt samtal') next.title = text.replace(/\s+/g, ' ').slice(0, 80);
+          next.messages.push({ ...message('user', text), id: input.id }, message('system', response.slice(0, 16000)));
+        });
+        return;
+      }
+    }
     const agent = input.continuation ? assistantChatAgent(input.continuation.model, this.bridge.agent()) : assistantAgentConfig(this.bridge.agent());
     if (!kinds.length && agent.backend === 'berget' && !this.bridge.berget().configured) throw new Error('Anslut Berget med din API-nyckel först.');
     if (input.continuation) {
@@ -393,7 +463,7 @@ export class AssistantChat {
       if (current.id !== conversation.id || !current.messages.some(entry => entry.id === source!.id) || current.messages.some(entry => entry.continuation?.from === source!.id) || current.messages.filter(entry => entry.role === 'user').at(-1)?.id !== user!.id || !roomForTurn(current, text)) throw new Error('Samtalet har ändrats. Välj det senaste svaret.');
     }
     const selection = !kinds.length && conversation.context ? this.bridge.resolveContext?.(conversation.context) : undefined;
-    const turn: Turn = { id: user?.id ?? input.id, conversation: conversation.id, replyId: input.continuation ? input.id : randomUUID(), agent, continuing: !!input.continuation, windowId: input.windowId, moduleReplies: new Set() };
+    const turn: Turn = { id: user?.id ?? input.id, conversation: conversation.id, replyId: input.continuation ? input.id : randomUUID(), agent, continuing: !!input.continuation, windowId: input.windowId, moduleReplies: new Set(), started: performance.now() };
     // Reserve inference before persistence yields, so concurrent callers cannot
     // both pass the active-turn guard while the first write is in progress.
     this.active = turn;
@@ -436,7 +506,7 @@ export class AssistantChat {
         checkpoint: async () => { throw new Error('Starta ett uppdrag för att bedöma mejl.'); }, help: async () => { throw new Error('Starta ett uppdrag för att läsa ett konto.'); },
         partial: async partial => { if (this.valid(turn)) this.partials.set(turn.replyId, partial.slice(0, 16000)); },
         status: async status => { if (this.valid(turn)) this.activity = { message: status.slice(0, 500), updatedAt: stamp() }; },
-        usage: async usage => { if (this.valid(turn)) addUsage(turn, usage); },
+        usage: async usage => { if (this.valid(turn)) turn.usage = sumAssistantUsage(turn.usage, usage); },
         chatReply: async answer => this.reply(turn, answer),
         chatFiles: async request => {
           if (!this.valid(turn)) throw new Error('Samtalet har stoppats.');
@@ -497,6 +567,7 @@ export class AssistantChat {
       await this.conversations.edit(turn.conversation, next => {
         if (!this.valid(turn)) return;
         const reply = next.messages.find(entry => entry.id === turn.replyId)!; reply.text = text.slice(0, 16000); reply.status = status;
+        if (turn.executed) reply.elapsedMs = elapsed(turn);
         if (turn.usage) reply.usage = turn.usage;
       });
     } catch (error) {
@@ -798,7 +869,7 @@ export class AssistantChat {
     if (input.conversationId && input.conversationId !== conversation.id) throw new Error('Samtalet har ändrats.');
     if (this.conversations.hasMessage(input.id)) return;
     this.linked(conversation.id, input.moduleId, input.runId);
-    await this.conversations.edit(conversation.id, next => { next.messages.push({ ...message('user', text), id: input.id }); });
+    await this.conversations.edit(conversation.id, next => { next.messages.push({ ...message('user', text), id: input.id, moduleDialogue: true }); });
     try { await this.replyModule(conversation.id, input, text, input.id); }
     catch (error) { await this.conversations.edit(conversation.id, next => { next.messages.push(message('system', 'Svaret kunde inte bekräftas. Kontrollera funktionens status innan du försöker igen.')); }); throw error; }
   }
@@ -841,9 +912,15 @@ export class AssistantChat {
     const text = `${label}: ${run.label}\n${run.summary || run.message}`.slice(0, 16000);
     // A finished check records Mejl's numbers once; later changes in Mejl do not rewrite the record.
     const counts = run.status === 'review' && run.task !== 'send' && !current.task?.counts ? inbox : undefined;
-    if (current.text === text && current.task?.status === run.status && !counts) return;
+    const duration = Date.parse(run.updatedAt) - Date.parse(run.startedAt);
+    const finished = run.status !== 'running' && run.status !== 'waiting';
+    const timed = finished && Number.isSafeInteger(duration) && duration >= 0;
+    if (current.text === text && current.task?.status === run.status && !counts && (!timed || current.elapsedMs !== undefined) && (!run.usage || JSON.stringify(current.usage) === JSON.stringify(run.usage))) return;
     await this.conversations.edit(conversation.id, next => {
       const entry = next.messages.find(item => item.id === current.id)!; entry.text = text; entry.task!.status = run.status;
+      if (run.model) entry.task!.model = run.model;
+      if (timed) entry.elapsedMs = duration; else delete entry.elapsedMs;
+      if (run.usage) entry.usage = { ...run.usage };
       if (counts) entry.task!.counts = { ...counts };
     });
   }
@@ -854,6 +931,7 @@ export class AssistantChat {
       if (turn) await this.conversations.edit(turn.conversation, next => {
         const reply = next.messages.find(entry => entry.id === turn.replyId)!;
         reply.status = 'interrupted'; reply.text = this.partials.get(turn.replyId) || 'Svaret stoppades. Ett redan startat uppdrag fortsätter tills du stoppar det på uppdragskortet.';
+        if (turn.executed) reply.elapsedMs = elapsed(turn);
         if (turn.usage) reply.usage = turn.usage;
       });
     } finally { if (turn) this.partials.delete(turn.replyId); await this.executor.stop(); }
@@ -871,6 +949,28 @@ export class AssistantChat {
     });
   }
   async remove(id: string): Promise<void> { if (this.active?.conversation === id) await this.stop(); if (this.routineTurn?.conversation === id) this.routineTurn = undefined; await this.executor.closeWeb?.(id); await this.files.removeConversation(id); await this.conversations.remove(id); }
+  /** Runs on the controller queue. Automatic retention must never cancel work or discard an unresolved approval. */
+  async pruneBefore(cutoffIso: string): Promise<number> {
+    const cutoff = Date.parse(dateTimeSchema.parse(cutoffIso));
+    const store = this.conversations;
+    await Promise.all([store.ready(), this.files.ready()]);
+    if (store.unavailable || this.files.unavailable) throw new Error('Samtal eller bilagor kunde inte läsas. Ingen automatisk rensning gjordes.');
+    let removed = 0;
+    for (const { id } of store.conversations) {
+      const current = store.find(id);
+      if (!current || this.closed || this.receiptJobs.size || current.pinned || current.context || current.moduleTarget
+        || [store.selected.id, store.scheduleConversationId, store.watchConversationId, store.routineConversationId,
+          this.active?.conversation, this.routineTurn?.conversation].includes(id)
+        || Date.parse(current.updatedAt) >= cutoff || this.files.drafts(id, this.attachedFiles(current)).length) continue;
+      if (current.messages.some(entry => entry.status === 'pending' || entry.module
+        || entry.task && !['review', 'failed'].includes(entry.task.status ?? '')
+        || entry.card && ['pending', 'applying', 'uncertain'].includes(entry.card.status)
+        || entry.continuation?.effect === 'possible' && entry.status !== 'complete')) continue;
+      await this.remove(id);
+      removed++;
+    }
+    return removed;
+  }
   /** Whether a routine's turn is running. */
   get routineBusy(): boolean { return !!this.routineTurn; }
   /**
@@ -887,13 +987,15 @@ export class AssistantChat {
     const agent = assistantAgentConfig(input.agent);
     const replyId = randomUUID(), heading = `Rutin: ${input.title}`;
     const conversation = await this.conversations.postRoutine({ ...message('assistant', heading), id: replyId, status: 'pending', model: assistantChatModel(agent) });
-    const turn: Turn = { id: randomUUID(), conversation, replyId, agent, moduleReplies: new Set(), routine: input.title };
+    const turn: Turn = { id: randomUUID(), conversation, replyId, agent, moduleReplies: new Set(), routine: input.title, started: performance.now() };
     this.routineTurn = turn;
     let ended = false;
     const end = async (outcome: ChatRoutineOutcome, status: 'complete' | 'failed') => {
-      await this.routineReply(turn, outcome.text, status);
       if (ended) return; ended = true;
-      await input.done(outcome);
+      const saved = await this.routineReply(turn, outcome.text, status);
+      await input.done(!saved && outcome.status === 'ok'
+        ? { status: 'failed', failure: 'unavailable', text: 'Rutinens svar kunde inte sparas i samtalet Rutiner.' }
+        : outcome);
     };
     const refused = (text: string) => async () => { throw new Error(text); };
     const now = stamp();
@@ -915,7 +1017,7 @@ export class AssistantChat {
         checkpoint: refused('En rutin bedömer inga mejl.'), help: refused('En rutin läser inga konton.'),
         partial: async partial => { if (this.valid(turn)) this.partials.set(turn.replyId, `${heading}\n${partial}`.slice(0, 16000)); },
         status: async () => {},
-        usage: async usage => { if (this.valid(turn)) addUsage(turn, usage); },
+        usage: async usage => { if (this.valid(turn)) turn.usage = sumAssistantUsage(turn.usage, usage); },
         chatReply: async answer => end({ status: 'ok', text: answer }, 'complete'),
         chatFiles: async request => {
           if (!this.valid(turn)) throw new Error('Rutinen har stoppats.');
@@ -932,7 +1034,7 @@ export class AssistantChat {
         webActivity: async lines => {
           const activity = assistantWebActivityLines(lines);
           if (!this.valid(turn) || !activity.length) return;
-          await this.conversations.edit(turn.conversation, next => { if (next.messages.length < 99) next.messages.push({ ...message('system', ''), webActivity: activity }); });
+          await this.conversations.postRoutineActivity(turn.conversation, turn.replyId, { ...message('system', ''), webActivity: activity });
         },
         chatTask: refused('En rutin kan inte starta uppdrag.'),
       });
@@ -944,17 +1046,16 @@ export class AssistantChat {
     }
   }
   /** Closes a routine's message with its heading; a message removed meanwhile is left alone. */
-  private async routineReply(turn: Turn, text: string, status: 'complete' | 'failed' | 'interrupted'): Promise<void> {
+  private async routineReply(turn: Turn, text: string, status: 'complete' | 'failed' | 'interrupted'): Promise<boolean> {
     const live = this.valid(turn);
     if (this.routineTurn === turn) this.routineTurn = undefined;
     this.partials.delete(turn.replyId);
-    if (!live && status !== 'interrupted') return;
+    if (!live && status !== 'interrupted') return false;
     try {
-      await this.conversations.edit(turn.conversation, next => {
-        const reply = next.messages.find(entry => entry.id === turn.replyId);
-        if (reply?.status === 'pending') { reply.text = `Rutin: ${turn.routine}\n${text}`.slice(0, 16000); reply.status = status; if (turn.usage) reply.usage = turn.usage; }
+      return await this.conversations.finishRoutine(turn.conversation, turn.replyId, {
+        text: `Rutin: ${turn.routine}\n${text}`.slice(0, 16000), status, elapsedMs: elapsed(turn), ...(turn.usage ? { usage: turn.usage } : {}),
       });
-    } catch { /* The conversation was removed meanwhile. */ }
+    } catch { return false; }
   }
   /** The host stopped a running routine; its message says why. */
   async endRoutine(text: string): Promise<void> {

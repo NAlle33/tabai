@@ -23,13 +23,13 @@ function fixtureSavedList(chat, kind) {
 export function chatFixture(workspace) {
   const chat = state(workspace), current = chat.records.find(record => record.id === chat.selected);
   const webOff = !assistantWebEnabled(workspace.settings.web);
-  const watches = chat.watches.map(watch => ({ ...watch, running: false, runsPerDay: 'hours' in watch.cadence ? 24 / watch.cadence.hours : 1, ...(webOff ? { paused: 'Webbåtkomsten är avstängd' } : {}) }));
+  const watches = chat.watches.map(watch => ({ ...watch, running: false, runsPerDay: assistantWatchRunsPerDay(watch.cadence), ...(webOff ? { paused: 'Webbåtkomsten är avstängd' } : {}) }));
   // Routines as the host projects them: days sorted, a next run while enabled, and the task's label.
   const routines = (chat.routines ?? []).map(({ nextRunAt, ...routine }) => ({ ...routine, running: false, runsPerWeek: routine.schedule.days?.length || 7,
     ...(routine.enabled ? { nextRunAt } : {}), ...(routine.kind === 'task' ? { label: ROUTINE_TASKS[routine.task] } : {}) }));
   const routineFields = { routines, routineNotifications: chat.routineNotifications !== false, ...(chat.records.some(record => record.id === chat.routineConversationId) ? { routineConversationId: chat.routineConversationId } : {}) };
   // The fixture is a current host: it clears a named conversation, so it says so.
-  return { clearById: true, ...routineFields, watches, watchModel: chat.watchModel, ...(chat.watchesError ? { watchesError: chat.watchesError } : {}), ...(chat.records.some(record => record.id === chat.watchConversationId) ? { watchConversationId: chat.watchConversationId } : {}), ...(chat.profile ? { profile: chat.profile } : {}), fileDrafts: (current.files ?? []).map(({bytes, ...file}) => file), id: current.id, title: current.title, messages: current.messages.map(message => message.lists ? { ...message, lists: message.lists.map(list => fixtureSavedList(chat, list.kind)) } : message), ...(chat.search ? { search: chat.search } : {}), ...(chat.focusMessageId ? { focusMessageId: chat.focusMessageId, focusRequestId: chat.focusRequestId } : {}), busy: chat.records.some(record => record.busy), ...(chat.records.find(record => record.busy) ? { activeConversationId: chat.records.find(record => record.busy).id } : {}), model: chat.model, taskModel: chat.taskModel, berget: chat.berget, ...(current.context ? { context: current.context } : {}), ...(current.moduleTarget ? { moduleTarget: current.moduleTarget } : {}), conversations: chat.records.filter(record => !chat.query || record.title.toLocaleLowerCase('sv-SE').includes(chat.query.toLocaleLowerCase('sv-SE'))).map(({ id, title, updatedAt, messages, busy, context }) => ({ id, title, updatedAt, count: messages.length, busy, ...(context ? { context } : {}) })), query: chat.query, memories: chat.memories, connections: chat.connections, budget: chat.budget, ...(chat.budgetError ? { budgetError: chat.budgetError } : {}), ...(current.activity ? { activity: current.activity } : {}) };
+  return { clearById: true, ...routineFields, watches, watchModel: chat.watchModel, ...(chat.watchQuiet ? { watchQuiet: chat.watchQuiet } : {}), ...(chat.watchesError ? { watchesError: chat.watchesError } : {}), ...(chat.records.some(record => record.id === chat.watchConversationId) ? { watchConversationId: chat.watchConversationId } : {}), ...(chat.profile ? { profile: chat.profile } : {}), fileDrafts: (current.files ?? []).map(({bytes, ...file}) => file), id: current.id, title: current.title, messages: current.messages.map(message => message.lists ? { ...message, lists: message.lists.map(list => fixtureSavedList(chat, list.kind)) } : message), ...(chat.search ? { search: chat.search } : {}), ...(chat.focusMessageId ? { focusMessageId: chat.focusMessageId, focusRequestId: chat.focusRequestId } : {}), busy: chat.records.some(record => record.busy), ...(chat.records.find(record => record.busy) ? { activeConversationId: chat.records.find(record => record.busy).id } : {}), model: chat.model, taskModel: chat.taskModel, berget: chat.berget, ...(current.context ? { context: current.context } : {}), ...(current.moduleTarget ? { moduleTarget: current.moduleTarget } : {}), conversations: chat.records.filter(record => !chat.query || record.title.toLocaleLowerCase('sv-SE').includes(chat.query.toLocaleLowerCase('sv-SE'))).map(({ id, title, updatedAt, messages, busy, context }) => ({ id, title, updatedAt, count: messages.length, busy, ...(context ? { context } : {}) })), query: chat.query, memories: chat.memories, connections: chat.connections, budget: chat.budget, ...(chat.budgetError ? { budgetError: chat.budgetError } : {}), ...(current.activity ? { activity: current.activity } : {}) };
 }
 /** A synthetic checkout area for a web card's image, drawn here; no shop is ever captured for the fixture. */
 function fixtureCardImage() {
@@ -195,11 +195,13 @@ export function chatFixtureCommand(workspace, operation, input) {
       log.messages.push({ id: randomUUID(), role: 'assistant', text: `Rutin: ${routine.title}\nSyntetiskt svar: veckan var lugn.`, createdAt: at, status: 'complete', model: chat.model });
     }
   }
+  else if (input.action === 'watch-quiet') chat.watchQuiet = input.quiet === 'off' ? undefined : JSON.parse(input.quiet);
   else if (input.action === 'watch-model') { assert.match(input.model, /^(codex|claude|local|berget):/); chat.watchModel = input.model; }
   else if (input.action.startsWith('watch-')) {
     const watch = chat.watches.find(entry => entry.id === input.watchId); assert.ok(watch);
     // Like the host, the user's own pause or resume replaces an automatic pause and starts the count over.
     if (input.action === 'watch-pause') { watch.enabled = input.paused === 'false'; delete watch.failedRuns; delete watch.pausedAfterFailures; }
+    else if (input.action === 'watch-schedule') { assert.equal(input.before, JSON.stringify(watch.cadence)); watch.cadence = JSON.parse(input.cadence); }
     else if (input.action === 'watch-delete') chat.watches = chat.watches.filter(entry => entry.id !== watch.id);
     else {
       assert.equal(input.action, 'watch-run'); assert(assistantWebEnabled(workspace.settings.web));
@@ -683,6 +685,18 @@ export async function assistantChatPanelChecks({ ui, until, check, rpc, panelSes
   await ui(`document.querySelector('${scope} .assistant-model-trigger').click()`);
   await until(() => ui(`document.querySelector('${scope} .assistant-model-menu').matches(':popover-open') && document.querySelector('${scope} .assistant-model-trigger').getAttribute('aria-expanded')==='true'`), 'model menu opened');
   assert.match(await ui(`document.querySelector('${scope} .assistant-model-menu').textContent`), /skickas till OpenAI via Codex/);
+  const advice = await ui(`(()=>{
+    const root=document.querySelector('${scope} .assistant-chat-advice'), [priority, complexity]=root.querySelectorAll('select');
+    root.open=true;
+    const ask=(value,difficulty)=>{priority.value=value; complexity.value=difficulty; priority.dispatchEvent(new Event('change')); return root.querySelector('p').textContent;};
+    const result=[ask('private','advanced'),ask('cost','simple'),ask('cloud','advanced')];
+    root.open=false;
+    return [...result,document.querySelector('${scope} .assistant-model-name').textContent];
+  })()`);
+  check('model advice weighs privacy, cost and complexity without changing the saved choice', () => {
+    assert.match(advice[0], /Qwen3.5/); assert.match(advice[1], /ingen avgift/);
+    assert.match(advice[2], /GPT-6.1 Sol/); assert.equal(advice[3], 'GPT-6.1 Terra');
+  });
   await ui(`(()=>{const radio=document.querySelector('${scope} .assistant-model-menu input[value="codex:gpt-6.1-sol"]');radio.checked=true;radio.dispatchEvent(new Event('change',{bubbles:true}));})()`);
   await until(() => ui(`document.querySelector('${settings} [name="chat-model"]').value==='codex:gpt-6.1-sol' && document.querySelector('${scope} .assistant-model-name').textContent==='GPT-6.1 Sol' && !document.querySelector('${scope} .assistant-model-menu').matches(':popover-open')`), 'composer model choice saved');
   await select('chat-model', 'codex:gpt-6.1-terra');
@@ -1137,10 +1151,10 @@ export async function assistantApprovalCardChecks({ ui, until, check, rpc, panel
   if (process.env.CCMCP_HEADLESS) {
     // Headless Chrome answers its own permission prompt; a headed run leaves the prompt to a person.
     const tap = () => rpc('Runtime.evaluate', { expression: `document.querySelector(${JSON.stringify(toggle)}).click()`, userGesture: true }, panelSession);
-    const menus = "Promise.all(['tabai-ask-selection','tabai-share-page','tabai-ask-link'].map(id=>chrome.contextMenus?chrome.contextMenus.update(id,{}).then(()=>true,()=>false):false))";
+    const menus = "Promise.all(['tabai-ask-selection','tabai-watch-selection','tabai-share-page','tabai-ask-link'].map(id=>chrome.contextMenus?chrome.contextMenus.update(id,{}).then(()=>true,()=>false):false))";
     await tap();
     await until(() => ui(`chrome.permissions.contains({permissions:['contextMenus']}).then(granted=>granted&&!document.querySelector(${JSON.stringify(toggle)}).disabled)`), 'the permission granted on the click');
-    await until(async () => (await ui(menus)).every(Boolean), 'the worker created the three menu items');
+    await until(async () => (await ui(menus)).every(Boolean), 'the worker created the four menu items');
     const on = await ui(`({checked:document.querySelector(${JSON.stringify(toggle)}).checked,status:document.querySelector('${row} .assistant-context-menu-status').textContent})`);
     await tap();
     await until(() => ui(`chrome.permissions.contains({permissions:['contextMenus']}).then(granted=>!granted&&!document.querySelector(${JSON.stringify(toggle)}).disabled)`), 'the permission removed');
@@ -1162,15 +1176,26 @@ export async function assistantApprovalCardChecks({ ui, until, check, rpc, panel
       await ui(`(()=>{
         const send=chrome.runtime.sendMessage,count={added:0,removed:0},events=[chrome.permissions.onAdded,chrome.permissions.onRemoved],originals=events.map(event=>[event.addListener,event.removeListener]);
         events.forEach((event,index)=>{const [add,remove]=originals[index];event.addListener=function(...rest){count.added++;return add.apply(this,rest);};event.removeListener=function(...rest){count.removed++;return remove.apply(this,rest);};});
+        // Observe the actual removal in the same page. A second poll can
+        // rebuild the panel before the next CDP round trip sees the empty slot.
+        const selector='[data-module-id="${other}"]';
+        const panel=document.querySelector(selector);
+        const observer=new MutationObserver(()=>{
+          if(!panel.isConnected && !document.querySelector(selector)) {
+            window.__recreate.gone=true;
+            observer.disconnect();
+          }
+        });
+        observer.observe(document.getElementById('personal-modules'),{childList:true});
         let drop=true;
         const filter=function(message,...rest){const reply=send.call(chrome.runtime,message,...rest);
           return drop&&message?.command?.action==='modules'?Promise.resolve(reply).then(value=>{if(!value?.ok||!Array.isArray(value.result))return value;drop=false;return {...value,result:value.result.filter(module=>module.id!==${JSON.stringify(other)})};}):reply;};
         chrome.runtime.sendMessage=filter;
-        window.__recreate={count,restore:()=>{chrome.runtime.sendMessage=send;events.forEach((event,index)=>{event.addListener=originals[index][0];event.removeListener=originals[index][1];});}};
+        window.__recreate={count,gone:false,restore:()=>{observer.disconnect();chrome.runtime.sendMessage=send;events.forEach((event,index)=>{event.addListener=originals[index][0];event.removeListener=originals[index][1];});}};
         if(chrome.runtime.sendMessage!==filter||events.some((event,index)=>event.addListener===originals[index][0]||event.removeListener===originals[index][1]))throw new Error('the panel cannot be observed');
       })()`);
       await ui(`document.querySelector('#refresh').click()`);
-      const gone = await until(() => ui(`!document.querySelector('[data-module-id="${other}"]')`), 'the other panel disposed').then(() => true, () => false);
+      const gone = await until(() => ui('window.__recreate.gone'), 'the other panel disposed').then(() => true, () => false);
       await ui(`document.querySelector('#refresh').click()`);
       const back = gone && await until(() => ui(`!!document.querySelector('[data-module-id="${other}"] .assistant-workspace [name="context-menu"]')`), 'the other panel built again').then(() => true, () => false);
       counted = { other: !!other, gone, back, ...await ui('({...window.__recreate.count})') };
@@ -1271,7 +1296,7 @@ export async function assistantCompareCardChecks({ ui, until, check, rpc, panelS
   const first = await watchCards();
   check('Bevaka priset gives the existing new-watch card for the row: its page, "Säg till när priset är under 529 kr" and every six hours, waiting for Godkänn; a second tap adds none', () => {
     assert.equal(first.length, 1);
-    assert.deepEqual({ ...first[0], id: undefined }, { id: undefined, title: 'Bevaka: Laddkabel Typ 2, 5 m hos Butik B', status: 'pending', warning: null, buttons: ['Godkänn', 'Avvisa'],
+    assert.deepEqual({ ...first[0], id: undefined }, { id: undefined, title: 'Bevaka: Laddkabel Typ 2, 5 m hos Butik B', status: 'pending', warning: null, buttons: ['Godkänn', 'Avvisa', 'Provkör'],
       detail: `Sida: ${base}/butik-b\nVillkor: Säg till när priset är under 529 kr\nSchema: var 6:e timme, 4 körningar per dygn.\nModell: Lokal · Qwen3.5 4B. Körs på den här datorn utan kostnad.` });
   });
   await command({ action: 'chat-fixture-watch-capacity' });
@@ -1351,7 +1376,7 @@ export async function assistantWatchEntryChecks({ ui, rpc, panelSession, until, 
   await until(async () => await surface() === 'watches' && await ui(`document.querySelector('${card} .assistant-topbar-title').textContent==='Bevakningar' && !document.querySelector('${card} .assistant-view-watches').hidden`), 'one tap opens the list');
   const list = await ui(`(()=>{const view=document.querySelector('${card} .assistant-view-watches');return {rows:[...view.querySelectorAll('[data-watch-id]')].map(row=>[row.querySelector('h4').textContent,[...row.querySelectorAll('button')].map(button=>button.textContent)]),results:!!view.querySelector('[data-section="watches"] > button'),back:document.querySelector('${card} .assistant-back').getAttribute('aria-label')};})()`);
   check('one tap on the row opens the list with Kör nu, Pausa and Ta bort', () => {
-    assert.deepEqual(list.rows, [['Syntetisk lagerstatus', ['Kör nu', 'Pausa', 'Ta bort']]]); assert.equal(list.results, true); assert.equal(list.back, 'Tillbaka till chatten');
+    assert.deepEqual(list.rows, [['Syntetisk lagerstatus', ['Kör nu', 'Pausa', 'Ändra tid', 'Historik', 'Ta bort']]]); assert.equal(list.results, true); assert.equal(list.back, 'Tillbaka till chatten');
   });
   await capturePanelShots({ ui, rpc, panelSession, artifactDir, until }, card, 'watches-list', async () => { if (await surface() !== 'watches') await click('.assistant-watch-entry'); await until(async () => await surface() === 'watches', 'list for screenshots'); }, [375, 1440]);
   await click('.assistant-back');

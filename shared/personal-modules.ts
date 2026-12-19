@@ -1,6 +1,6 @@
 import * as z from "zod";
 import { dateTimeSchema, uuidSchema } from "./stable-schemas";
-import { assistantAccountSchema, assistantWorkspaceSchema } from "./assistant";
+import { assistantAccountSchema, assistantItemSchema, assistantWorkspaceSchema } from "./assistant";
 import { assistantLocalRuntimeSchema } from "./assistant-diagnostics";
 import { assistantChatViewSchema } from './assistant-chat';
 
@@ -51,6 +51,7 @@ const draftSchema = z.object({ context: z.string().max(180), revision: z.number(
 export const moduleViewSchema = z.object({
   chat: assistantChatViewSchema.optional(),
   assistant: assistantWorkspaceSchema.optional(),
+  assistantMailItem: assistantItemSchema.optional(),
   localRuntime: assistantLocalRuntimeSchema.optional(),
   title: z.string().min(1).max(120),
   description: text,

@@ -75,6 +75,14 @@ export class AssistantBudget {
     if (blocked) throw new Error('Berget-anropet stoppades av månadsbudgeten. Ändra gränsen i inställningarna för att tillåta fler anrop.');
     return id;
   }
+  /** Only the reserving process can know that HTTP dispatch never began. */
+  async releaseUnsent(id: string): Promise<void> {
+    await this.change(ledger => {
+      const index = ledger.entries.findIndex(entry => entry.id === id && entry.status === 'reserved' && entry.ownerPid === process.pid);
+      if (index < 0) throw new Error('Budgetreservationen kan inte frigöras.');
+      ledger.entries.splice(index, 1);
+    });
+  }
   async settle(id: string, usage?: { prompt_tokens?: number; completion_tokens?: number }): Promise<number | undefined> {
     return this.change(ledger => {
       const entry = ledger.entries.find(entry => entry.id === id);

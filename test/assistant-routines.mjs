@@ -267,7 +267,7 @@ try {
   assert.match(task.context.run.instructions, /^Kontrollera samtliga aktiverade mejlkonton\./, 'the morning check\'s own instructions');
   assert.equal(background.starts.length, 2, 'a task routine needs no background executor');
   saved = await shown('Mejlkoll');
-  assert.deepEqual([saved.lastResult.status, saved.lastResult.taskId, saved.running], ['ok', task.context.run.id, false]);
+  assert.deepEqual([saved.lastResult, saved.running], [undefined, true], 'launch is not a successful outcome');
   log = (await request('correct', { action: 'chat-select', conversationId: await rutiner() })).chat;
   const pointer = log.messages.find(entry => entry.task?.id === task.context.run.id);
   assert.deepEqual([pointer.role, pointer.task.label], ['system', 'Rutin: Mejlkoll'], 'a short pointer to Mejl, which the panel links there');
@@ -277,6 +277,8 @@ try {
   await task.callbacks.finish({ summary: 'Inget nytt som behöver svar.', findings: [], coverage: [{ accountId: account.id, status: 'checked', message: 'Inkorgen är läst.' }] });
   assert.deepEqual(notices.slice(noticed).map(entry => entry.kind ?? 'mail').at(-1), 'routine', 'the routine is done when its task is');
   assert.equal(notices.at(-1).routineTitle, 'Mejlkoll');
+  saved = await shown('Mejlkoll');
+  assert.deepEqual([saved.lastResult.status, saved.lastResult.taskId, saved.running], ['ok', task.context.run.id, false]);
   log = (await request('status')).chat;
   assert.match(log.messages.find(entry => entry.task?.id === task.context.run.id).text, /^Resultat: Rutin: Mejlkoll\nInget nytt/, 'the pointer follows the task');
 
@@ -358,6 +360,25 @@ try {
   task = workflow.starts.at(-1);
   assert.deepEqual([task.context.run.task, task.context.run.instructions, task.context.run.scheduled], ['custom', 'Sammanfatta veckans mejl.', undefined], 'Kör nu starts the shortcut as the user would');
   await request('stop');
+  assert.equal((await shown('Veckans mejl')).lastResult.failure, 'stopped');
+  const launchShortcut = async () => {
+    await request('correct', { action: 'routine-run', routineId: saved.id });
+    return workflow.starts.at(-1).callbacks;
+  };
+  await (await launchShortcut()).exit('Modellen avslutades.', 'run');
+  await (await launchShortcut()).exit('Ingen kontakt.', 'disconnected');
+  assert.equal((await shown('Veckans mejl')).failedRuns, 1, 'disconnect does not clear a prior failure');
+  await (await launchShortcut()).finish({ summary: 'Klart.', findings: [], coverage: [{ accountId: account.id, status: 'checked', message: 'Klart.' }] });
+  assert.equal((await shown('Veckans mejl')).failedRuns, undefined, 'only a finished success resets the count');
+  for (let count = 1; count <= 3; count++) {
+    const run = await launchShortcut();
+    await run.exit('Uppdraget misslyckades.', 'run');
+    await run.exit('Sen dubblett.', 'run');
+    const currentTask = await shown('Veckans mejl');
+    assert.deepEqual([currentTask.failedRuns, currentTask.enabled], [count, count < 3]);
+  }
+  assert.equal((await shown('Veckans mejl')).pausedAfterFailures, true);
+  await request('correct', { action: 'routine-pause', routineId: saved.id, paused: 'false' });
   await request('correct', { action: 'save-shortcut', id: 'veckan', label: 'Veckans mejl', instructions: 'Sammanfatta veckans mejl.' });
   await request('correct', { action: 'delete-shortcut', id: 'veckan' });
   assert.equal((await shown('Veckans mejl')).label, 'Snabbknappen finns inte längre');

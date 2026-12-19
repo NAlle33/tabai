@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AssistantWatches, assistantRunFailure, assistantWatchDue, assistantWatchHistory, assistantWatchNextRun, assistantWatchOutcome, assistantWatchOverCapacity, assistantWatchRecord, assistantWatchRunsPerDay, assistantWatchScheduleText, assistantWatchSetEnabled, assistantWatchTrend, ASSISTANT_CONNECTED_MS, ASSISTANT_WATCH_CAPACITY_WARNING, ASSISTANT_WATCH_CHECK_MS, ASSISTANT_WATCH_UNREAD, ASSISTANT_WATCH_WEB_OFF } from '../dist/assistant-watches.mjs';
+import { AssistantWatches, assistantRunFailure, assistantWatchDue, assistantWatchHistory, assistantWatchNextRun, assistantWatchOutcome, assistantWatchOverCapacity, assistantWatchQuietAt, assistantWatchRecord, assistantWatchRunsPerDay, assistantWatchScheduleText, assistantWatchSetEnabled, assistantWatchTrend, ASSISTANT_CONNECTED_MS, ASSISTANT_WATCH_CAPACITY_WARNING, ASSISTANT_WATCH_CHECK_MS, ASSISTANT_WATCH_UNREAD, ASSISTANT_WATCH_WEB_OFF } from '../dist/assistant-watches.mjs';
 import { AssistantController } from '../dist/assistant-controller.mjs';
 import { watchdog } from './watchdog.mjs';
 
@@ -28,6 +28,66 @@ try {
   assert.equal(assistantWatchNextRun(ran, at('2026-11-03T12:00:00Z'), tz), '2026-11-04T07:00:00.000Z');
   assert.equal(assistantWatchDue(ran, at('2026-11-07T10:00:00Z'), tz), true, 'a computer that slept runs the missed watch');
   assert.equal(assistantWatchDue({ ...ran, lastRunAt: '2026-11-07T10:00:00.000Z' }, at('2026-11-07T10:05:00Z'), tz), false, 'four missed days are one run, not four');
+  // Multiple times share one set of local weekdays. No catch-up outside the chosen days.
+  const selectedDays = watch({ time: '07:30', additionalTimes: ['17:00', '07:30'], days: [1, 3, 5] });
+  assert.equal(assistantWatchScheduleText(selectedDays.cadence), 'måndag, onsdag och fredag kl. 07:30, 17:00, 6 körningar per vecka.');
+  assert.equal(assistantWatchRunsPerDay(selectedDays.cadence), 6 / 7);
+  assert.equal(assistantWatchNextRun(selectedDays, at('2026-11-02T13:05:00Z'), tz), '2026-11-02T16:00:00.000Z');
+  assert.equal(assistantWatchDue(selectedDays, at('2026-11-02T16:05:00Z'), tz), true);
+  assert.equal(assistantWatchDue(selectedDays, at('2026-11-03T16:05:00Z'), tz), false);
+  assert.equal(assistantWatchNextRun(selectedDays, at('2026-11-03T10:00:00Z'), tz), '2026-11-04T06:30:00.000Z');
+  assert.equal(assistantWatchNextRun({ ...selectedDays, scheduleChangedAt: '2026-11-04T07:00:00Z' }, at('2026-11-04T07:05:00Z'), tz), '2026-11-04T16:00:00.000Z');
+  assert.equal(assistantWatchNextRun(selectedDays, at('2026-11-07T10:00:00Z'), tz), '2026-11-09T06:30:00.000Z');
+  // Quiet alarms are grouped once after the interval, even when the controller restarts.
+  {
+    const dir = fresh(), store = new AssistantWatches(dir), quiet = { from: '22:00', to: '07:00' }, notices = [];
+    const notify = notice => notices.push(notice);
+    assert.equal(assistantWatchQuietAt(quiet, at('2026-11-02T20:59:00Z'), tz), false);
+    assert.equal(assistantWatchQuietAt(quiet, at('2026-11-02T21:00:00Z'), tz), true);
+    assert.equal(assistantWatchQuietAt({ from: '09:00', to: '17:00' }, at('2026-11-02T08:00:00Z'), tz), true);
+    await store.setQuiet(quiet);
+    await store.notice(daily.id, '2026-11-02T21:00:00Z', 'hit', tz, true, undefined, notify);
+    await store.notice(daily.id, '2026-11-03T01:00:00Z', 'paused', tz, true, undefined, notify);
+    assert.deepEqual(notices.map(notice => notice.desktop), [false, false]);
+    const restarted = new AssistantWatches(dir);
+    assert.deepEqual(restarted.quiet, quiet);
+    await restarted.flushNotices(at('2026-11-03T05:59:00Z'), tz, true, undefined, notify);
+    assert.equal(notices.length, 2);
+    await restarted.flushNotices(at('2026-11-03T06:00:00Z'), tz, true, undefined, notify);
+    await new AssistantWatches(dir).flushNotices(at('2026-11-03T06:01:00Z'), tz, true, undefined, notify);
+    assert.equal(notices.length, 3);
+    assert.deepEqual([notices[2].desktop, notices[2].watchCount, notices[2].kind], [true, 2, 'watch']);
+    assert.equal(JSON.stringify(notices).includes(daily.id), false);
+  }
+  // Selection watches are judged by the host from a matching quote and the last successful observation.
+  {
+    const page = { url: 'https://shop.example/vara' }, initial = { amount: 499, unit: 'kr' };
+    const selected = watch({ time: '08:00' }, { target: page, selection: { kind: 'price', text: '499 kr', initial } });
+    const check = (observed, extra, source = page) => assistantWatchOutcome({ changed: false, summary: 'Rapport', observed, ...extra, web: { succeeded: ['web_open'], sources: [{ text: 'Pris ' + observed, ...source }] } }, page, true, selected);
+    const value = amount => ({ value: { amount, unit: 'kr' } });
+    assert.equal(check('399 kr', value(399)).changed, true);
+    assert.equal(check('399 kr', value(399), { url: 'https://shop.example/annat' }).status, 'failed');
+    assert.equal(check('399 kr', value(399), { ...page, text: '400 kr' }).status, 'failed');
+    assert.equal(check('399 kr', value(399), { ...page, text: '1 399 kr' }).status, 'failed');
+    assert.equal(check('399 EUR', value(399)).status, 'failed');
+    assert.equal(check('399 kr', value(100)).status, 'failed');
+    assert.equal(check('399 kr', { value: { amount: 399, unit: 'EUR' } }).status, 'failed');
+    assert.equal(check('1 499,50 kr', value(1499.5)).changed, false);
+    selected.selection = { kind: 'threshold', text: '499 kr', initial, threshold: 400, direction: 'below' };
+    assert.equal(check('400 kr', value(400)).changed, false);
+    const cross = check('399 kr', value(399)); assert.equal(cross.changed, true);
+    assistantWatchRecord(selected, { ...cross, at: '2026-11-02T15:00:00Z' });
+    assistantWatchRecord(selected, { ...check('fel', {}), at: '2026-11-02T16:00:00Z' });
+    assert.equal(check('349 kr', value(349)).changed, false, 'still below after an interrupted comparison');
+    selected.selection.direction = 'above';
+    assert.equal(check('430 kr', value(430)).changed, true);
+    selected.selection = { kind: 'stock', text: 'Slut', inStock: false };
+    assert.equal(check('I lager', { inStock: true }).changed, true);
+    assert.equal(check('I lager', {}).status, 'failed');
+    selected.selection = { kind: 'text', text: 'Slut' };
+    assert.equal(check('I lager', {}).changed, true);
+    assert.equal(check('399 kr', { changed: true }).changed, false, 'the previous successful quote wins over the reported changed flag');
+  }
   // Daylight saving: the same local time in summer, and a skipped minute after the gap.
   assert.equal(assistantWatchNextRun(watch({ time: '08:00' }, { createdAt: '2026-03-28T12:00:00.000Z' }), at('2026-03-28T12:00:00Z'), tz), '2026-03-29T06:00:00.000Z');
   assert.equal(assistantWatchNextRun(watch({ time: '02:30' }, { createdAt: '2026-03-28T12:00:00.000Z' }), at('2026-03-28T12:00:00Z'), tz), '2026-03-29T01:30:00.000Z', '02:30 does not exist; 03:30 CEST follows the gap');
@@ -86,6 +146,62 @@ try {
     assert.equal(view[0].running, true); assert.equal(view[0].paused, ASSISTANT_WATCH_WEB_OFF); assert.equal(view[0].nextRunAt, undefined);
     await store.remove(first.id);
     assert.equal(store.list.length, 19);
+  }
+
+  // The panel tests a selection or a pending card without persisting, activating, notifying or posting it.
+  {
+    const dir = fresh(), alarms = [], starts = [], now = at('2026-11-02T13:00:00Z');
+    const executor = { async start(context, callbacks) { starts.push({ context, callbacks }); }, async stop() {}, async close() {} };
+    const host = new AssistantController(process.cwd(), dir, undefined, { watchExecutor: executor, chatExecutor: executor, clock: () => now, awakeMs: 0, notice: notice => alarms.push(notice) });
+    controllers.push(host);
+    const status = async () => (await host.request('status', {})).chat;
+    const act = input => host.request('correct', input);
+    const web = async enabled => {
+      const current = (await host.request('status', {})).assistant;
+      await act({ action: 'settings', revision: String(current.revision), settings: JSON.stringify({ ...current.settings, web: { level: enabled ? 'read' : 'off', login: false, fullAccess: enabled } }) });
+    };
+    const draft = { title: 'Pris', url: 'https://shop.example/produkt', cadence: { time: '08:00' }, selection: { kind: 'price', text: '499 kr', initial: { amount: 499, unit: 'kr' } } };
+    const model = (await status()).watchModel, trial = { action: 'watch-trial', draft: JSON.stringify(draft), model };
+    await assert.rejects(act(trial), /Söka och läsa/);
+    await web(true);
+    await assert.rejects(act({ ...trial, model: 'codex:stale' }), /ändrats/);
+    await assert.rejects(act({ ...trial, draft: JSON.stringify({ ...draft, url: 'http://localhost:9223/' }) }), /offentlig/);
+    await act(trial);
+    assert.deepEqual(starts.at(-1).context.settings.web, { level: 'read', login: false }, 'trials use read-only incognito even with full access on');
+    assert.equal((await status()).watchTrial.result, undefined);
+    const report = { changed: false, summary: 'Nu 399 kr', observed: '399 kr', value: { amount: 399, unit: 'kr' }, activity: [], web: { succeeded: ['web_open'], sources: [{ url: draft.url, text: 'Priset är 399 kr.' }] } };
+    const alarmCount = alarms.length;
+    await starts.at(-1).callbacks.watchReport(report);
+    assert.equal((await status()).watchTrial.result.changed, true);
+    assert.equal((await status()).watchConversationId, undefined);
+    assert.equal(alarms.length, alarmCount);
+    assert.equal(new AssistantWatches(dir).list.length, 0);
+    await act(trial); const stopped = starts.at(-1);
+    await web(false); await stopped.callbacks.watchReport(report);
+    assert.equal((await status()).watchTrial.result.failure, 'stopped');
+    await web(true);
+    await act({ action: 'chat-send', messageId: randomUUID(), message: 'Bevaka priset' });
+    const chat = starts.at(-1).callbacks;
+    const { cardId } = await chat.chatPropose({ kind: 'watch', title: 'En annan fråga', target: { query: 'väder' }, condition: 'Regn', cadence: { hours: 3 } });
+    await chat.chatReply('Godkänn kortet.');
+    await act({ action: 'watch-trial', cardId, model });
+    await starts.at(-1).callbacks.watchReport({ changed: false, summary: 'Sol', activity: [], web: { succeeded: ['web_search'] } });
+    assert.equal((await status()).messages.find(message => message.card?.id === cardId).card.status, 'pending');
+    await act({ action: 'chat-dismiss', cardId });
+    await assert.rejects(act({ action: 'watch-trial', cardId, model }), /redan hanterat/);
+    await act({ ...trial, action: 'watch-selection' });
+    await assert.rejects(act({ ...trial, action: 'watch-selection' }), /redan/);
+    const [saved] = (await status()).watches;
+    assert.equal(saved.enabled, true); assert.equal(saved.lastRunAt, undefined);
+    assert.deepEqual(saved.selection, draft.selection);
+    const edit = { action: 'watch-schedule', watchId: saved.id, model, before: JSON.stringify(draft.cadence), cadence: JSON.stringify({ time: '10:15', additionalTimes: ['14:30'], days: [2, 4] }) };
+    await act(edit); await assert.rejects(act(edit), /ändrats/);
+    await act({ action: 'watch-run', watchId: saved.id });
+    await starts.at(-1).callbacks.watchReport(report);
+    assert.equal((await status()).watches[0].lastResult.changed, true);
+    await host.close();
+    const restarted = new AssistantWatches(dir);
+    assert.equal(restarted.trial, undefined); assert.deepEqual(restarted.list[0].cadence, JSON.parse(edit.cadence));
   }
 
   // The controller: cards, scheduling through its existing timer, its own executor and model.
@@ -166,6 +282,7 @@ try {
   await assert.rejects(request('correct', { action: 'watch-run', watchId: elpris.id }), /körs redan/);
   // A result: saved on the watch, posted in "Bevakningar" without changing the selection, and a notice.
   const selected = (await request('status')).chat.id, noticesBefore = notices.length;
+  await request('correct', { action: 'watch-model', model: 'codex:gpt-6.1-terra' });
   await started.callbacks.watchReport({ changed: true, summary: 'Laddboxen kostar nu 4 990 kr enligt https://shop.example/laddbox', activity: ['Sökte med DuckDuckGo: laddbox pris'] });
   view = (await request('status')).chat;
   assert.equal(view.id, selected, 'a background result never selects its conversation');
@@ -179,6 +296,7 @@ try {
   assert.equal(view.title, 'Bevakningar');
   assert.equal(view.messages.at(-1).text, 'Bevakning: Laddbox\nStatus: Ändring\nLaddboxen kostar nu 4 990 kr enligt https://shop.example/laddbox');
   assert.equal(view.messages.at(-1).role, 'assistant', 'a model summary of web pages is never system text');
+  assert.equal(view.messages.at(-1).model, 'local:qwen3.5:4b-q4_K_M', 'changing the model during a run leaves its original attribution intact');
   assert.deepEqual(view.messages.at(-1).webActivity, ['Sökte med DuckDuckGo: laddbox pris'], 'the web lines Tabai registered travel as a typed list');
   await request('correct', { action: 'chat-select', conversationId: selected });
   // The next check: nothing is due before its time.
@@ -189,10 +307,15 @@ try {
   clock = at('2026-11-03T07:00:00.000Z'); await tick();
   assert.equal(watchExecutor.starts.length, 2); started = watchExecutor.starts[1];
   assert.equal(started.context.watch.title, 'Elpris');
-  await started.callbacks.exit('Den valda lokala modellen är inte hämtad. Hämta den under Inställningar och fortsätt sedan.');
+  assert.equal(started.context.settings.agent.model, 'gpt-6.1-terra', 'the next run uses the newly selected Codex model');
+  await request('correct', { action: 'watch-model', model: 'local:qwen3.5:4b-q4_K_M' });
+  await started.callbacks.exit('Codex kunde inte starta.');
   view = (await request('status')).chat;
-  assert.match(view.watches.find(entry => entry.title === 'Elpris').lastResult.summary, /lokala modellen är inte hämtad/);
+  assert.match(view.watches.find(entry => entry.title === 'Elpris').lastResult.summary, /Codex kunde inte starta/);
   assert.equal(view.watches.find(entry => entry.title === 'Elpris').lastResult.status, 'failed');
+  const failedLog = (await request('correct', { action: 'chat-select', conversationId: view.watchConversationId })).chat;
+  assert.equal(failedLog.messages.at(-1).model, 'codex:gpt-6.1-terra', 'failed runs also retain their original model');
+  await request('correct', { action: 'chat-select', conversationId: selected });
   await started.callbacks.watchReport({ changed: true, summary: 'sent', activity: [] });
   assert.equal((await request('status')).chat.watches.find(entry => entry.title === 'Elpris').lastResult.status, 'failed', 'a late report from an ended run changes nothing');
   clock = at('2026-11-03T07:06:00.000Z'); await tick();
@@ -535,6 +658,18 @@ try {
     const log = (await ask('correct', { action: 'chat-select', conversationId: (await ask('status')).chat.watchConversationId })).chat;
     assert.match(log.messages.at(-1).text, /^Bevakning: Hänger\nStatus: Ingen ändring\nPriset är 48 öre\/kWh[^\n]*\nVärde: 48 öre\/kWh$/, 'the value is shown in Bevakningar');
     assert.equal(seen.history.length, 8, 'every run is in the history');
+    const other = { url: 'https://hang.example/other' };
+    const unrelated = { changed: true, summary: 'Priset på en annan sida.', value: { amount: 1, unit: 'kr' }, activity: [],
+      web: { succeeded: ['web_search', 'web_open', 'web_read', 'web_find'], sources: [other] } };
+    assert.equal(assistantWatchOutcome(unrelated, query, true).status, 'ok', 'search watches keep their broader source set');
+    later(1); await pulse(); await (await run()).watchReport(unrelated);
+    const failed = (await shown()).lastResult;
+    assert.deepEqual([failed.status, failed.changed, failed.summary, failed.value], ['failed', false, ASSISTANT_WATCH_UNREAD, undefined]);
+    assert.equal(timeoutNotices.length, noticed, 'an unrelated result creates no change notice');
+    later(1); await pulse(); const retry = await run();
+    assert.deepEqual(runs.starts.at(-1).context.watch.previous, seen.lastResult, 'an unread run did not replace the comparison source');
+    await retry.watchReport({ changed: false, summary: 'Ompekad.', activity: [], web: { succeeded: ['web_open'], sources: [{ requestedUrl: url.url, url: 'https://new.example/' }] } });
+    assert.equal((await shown()).lastResult.status, 'ok', 'a verified redirect is still a read of the requested address');
     await host.close();
   }
 

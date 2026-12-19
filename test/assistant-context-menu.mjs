@@ -46,16 +46,17 @@ chrome.permissions.onAdded.listeners.forEach(listener => listener({ permissions:
 await settle();
 const items = [
   { id: 'tabai-ask-selection', title: 'Fråga Tabai om ”%s”', contexts: ['selection'], documentUrlPatterns: ['http://*/*', 'https://*/*'] },
+  { id: 'tabai-watch-selection', title: 'Bevaka med TabAI', contexts: ['selection'], documentUrlPatterns: ['http://*/*', 'https://*/*'] },
   { id: 'tabai-share-page', title: 'Dela sidan med Tabai', contexts: ['page'], documentUrlPatterns: ['http://*/*', 'https://*/*'] },
   { id: 'tabai-ask-link', title: 'Fråga Tabai om länken', contexts: ['link'], documentUrlPatterns: ['http://*/*', 'https://*/*'] },
 ];
-assert.deepEqual(created, items, 'the three items, on ordinary web pages only');
+assert.deepEqual(created, items, 'the four items, on ordinary web pages only');
 chrome.permissions.onAdded.listeners.forEach(listener => listener({ permissions: ['contextMenus'] }));
 chrome.runtime.onInstalled.listeners.forEach(listener => listener({ reason: 'update' }));
 await settle();
 assert.deepEqual(created, items, 'syncing again recreates the menu once, never twice');
 assert.equal(chrome.contextMenus.onClicked.listeners.length, 1, 'one click listener');
-assert.deepEqual(ASSISTANT_MENU_ITEMS.map(item => item.kind), ['selection', 'page', 'link']);
+assert.deepEqual(ASSISTANT_MENU_ITEMS.map(item => item.kind), ['selection', 'watch', 'page', 'link']);
 
 // Each choice opens the panel inside the gesture: the open call happens before the click handler returns.
 const click = (info, target = tab) => { order.length = 0; const before = opened.length; chrome.contextMenus.onClicked.listeners[0](info, target); return opened.length - before; };
@@ -65,6 +66,13 @@ await settle();
 assert.deepEqual(order, ['open', 'set']);
 assert.deepEqual((({ kind, windowId, tabId, url }) => ({ kind, windowId, tabId, url }))(last()), { kind: 'selection', windowId: 3, tabId: 7, url: tab.url });
 assert.equal(JSON.stringify(last()).includes('Hemligt'), false, "Chrome's selection text never travels; the panel reads the selection with Dela's rules");
+assert.equal(click({ menuItemId: 'tabai-watch-selection', pageUrl: tab.url, selectionText: '499 kr', frameId: 0 }), 1);
+await settle(); assert.deepEqual([last().kind, last().url], ['watch', tab.url]);
+assert.equal(JSON.stringify(last()).includes('499 kr'), false, 'a watch also re-reads in the panel');
+for (const unsafe of [{ editable: true }, { frameId: 3 }, { pageUrl: 'http://127.0.0.1/' }, { pageUrl: 'https://mail.google.com/' }, { pageUrl: 'https://shop.example/?token=privat' }]) {
+  await assistantMenuClicked({ menuItemId: 'tabai-watch-selection', pageUrl: tab.url, ...unsafe }, tab);
+  assert.equal(last().kind, 'failed'); assert.equal('url' in last(), false);
+}
 click({ menuItemId: 'tabai-ask-link', pageUrl: tab.url, linkUrl: 'https://other.example/produkt' }); await settle();
 assert.deepEqual([last().kind, last().url], ['link', 'https://other.example/produkt'], 'the link item carries the link itself');
 click({ menuItemId: 'tabai-share-page', pageUrl: tab.url }); await settle();

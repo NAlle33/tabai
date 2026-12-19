@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import { createDeflateRaw, deflateRawSync, deflateSync } from 'node:zlib';
 import { createCanvas } from '@napi-rs/canvas';
 import { AssistantChat } from '../dist/assistant-chat.mjs';
+import { AssistantController } from '../dist/assistant-controller.mjs';
 import { readAssistantFile } from '../dist/assistant-file-reader.mjs';
 import { watchdog } from './watchdog.mjs';
 
@@ -122,6 +123,43 @@ function scannedPdf(canvas) {
   return encodePdf(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 120] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>', `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`, Buffer.concat([Buffer.from(`<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${image.length} >>\nstream\n`), image, Buffer.from('\nendstream')])]);
 }
 try {
+  {
+    const dir = join(directory, 'documents'), controller = new AssistantController(root, dir);
+    const request = (action, input = {}) => controller.request('correct', { action, ...input });
+    const fileId = randomUUID(), bytes = Buffer.from('Privat referens 9014\n'.repeat(500));
+    try {
+      await request('chat-library-start', { fileId, name: 'Underlag.txt', size: String(bytes.length) });
+      await request('chat-file-chunk', { fileId, fileChunk: bytes.toString('base64'), offset: '0', library: 'true', quiet: 'true' });
+      await request('chat-library-finish', { fileId });
+      await until(() => controller.chat.view().library[0]?.status === 'ready');
+      const { chat } = await controller.request('status', {});
+      assert.equal(chat.library[0].preview, undefined, 'a private document is never included in the poll');
+      assert.equal(chat.fileDrafts.length, 0, 'an import does not attach it or make it available to a model');
+      assert.equal((await request('assistant-search', { query: '9014' })).chat.search.results.length, 0);
+      const page = (await controller.request('status', { libraryDocument: fileId })).chat.document;
+      assert.equal(page.text.length, 6000); assert.match(page.text, /9014/);
+      const rest = (await controller.request('status', { libraryDocument: fileId, documentOffset: String(page.text.length) })).chat.document;
+      assert.equal(page.text.length + rest.text.length, page.total);
+      await assert.rejects(controller.request('status', { libraryDocument: fileId, documentOffset: '-1' }), /position/);
+      await assert.rejects(request('chat-send', { messageId: randomUUID(), conversationId: chat.id, fileIds: JSON.stringify([fileId]), message: 'Läs' }), /hör inte/);
+      await assert.rejects(request('chat-delete', { conversationId: 'library' }));
+      await assert.rejects(request('chat-library-attach', { fileId, conversationId: randomUUID() }), /ändrats/);
+      const target = (await request('chat-new')).chat.id;
+      const attached = (await request('chat-library-attach', { fileId, conversationId: target })).chat.fileDrafts[0];
+      assert.notEqual(attached.id, fileId); assert.match(attached.preview, /9014/);
+      await assert.rejects(controller.request('status', { libraryDocument: attached.id }), /hör inte/);
+      await request('chat-library-remove', { fileId });
+      assert.equal(existsSync(join(dir, 'attachments', fileId + '.source')), false);
+      assert.equal(existsSync(join(dir, 'attachments', fileId + '.text')), false);
+      assert.equal(readFileSync(join(dir, 'attachments', 'files.json.bak'), 'utf8').includes(fileId), false);
+      assert.equal((await controller.request('status', {})).chat.fileDrafts[0].id, attached.id, 'removing the library document preserves the independent copy');
+      const copy = (await request('chat-library-save', { fileId: attached.id, conversationId: target })).chat.library[0];
+      await request('chat-clear', { conversationId: target });
+      assert.equal((await controller.request('status', { libraryDocument: copy.id })).chat.document.text, page.text, 'clearing a chat retains an explicitly saved copy');
+      writeFileSync(join(dir, 'attachments', copy.id + '.text'), 'x'.repeat(page.total));
+      await assert.rejects(request('chat-library-attach', { fileId: copy.id, conversationId: target }), /ändrats/);
+    } finally { await controller.close(); }
+  }
   const f = fixture();
   const file = await upload(f.chat, 'underlag.txt', Buffer.from('Svenskt underlag åäö. Belopp 4281 kr.\n'.repeat(400)));
   assert.equal(file.status, 'ready', file.error); assert.ok(file.textChars > 12000);
@@ -136,6 +174,40 @@ try {
   await turn.callbacks.chatTask('custom'); assert.ok(f.tasks[0].includes('4281 kr')); assert.ok(f.tasks[0].includes('obetrott underlag'));
   await turn.callbacks.chatReply('Läst');
   {
+    const { chat, starts, dir } = fixture(), store = chat.conversations;
+    const old = store.selected.id, attachment = await upload(chat, 'keep.txt', Buffer.from('Privat referens'));
+    await chat.send({ id: randomUUID(), text: 'Läs', fileIds: [attachment.id] });
+    await starts[0].callbacks.chatReply('Färdig');
+    await chat.manage({ action: 'chat-library-save', conversationId: old, fileId: attachment.id });
+    const document = chat.view().library[0];
+    const pinned = await store.create('Viktigt'); await store.pin(pinned, true);
+    await store.create('Mejlsammanhang', { kind: 'item', id: 'item', revision: 1, label: 'Aktivt' });
+    const scheduled = await store.create('Schema'); await store.scheduleFor(scheduled);
+    const entry = () => ({ id: randomUUID(), role: 'system', text: 'Status', status: 'complete', createdAt: new Date().toISOString() });
+    await store.postWatch(entry()); await store.postRoutine(entry());
+    for (const status of ['pending', 'applying', 'uncertain']) {
+      const id = await store.create(status);
+      await store.edit(id, record => record.messages.push({ ...entry(), card: { id: randomUUID(), title: 'Spara', detail: 'Vänta', status,
+        intent: { kind: 'memory', label: 'Färg', value: 'Röd', scope: 'general' } } }));
+    }
+    const active = await store.create('Pågår'); await chat.send({ id: randomUUID(), text: 'En fråga' });
+    const recent = await store.create('Nytt');
+    const selected = await store.create('Valt');
+    await store.change(state => {
+      for (const record of state.conversations) if (record.id !== recent) record.updatedAt = '2024-01-02T00:00:00Z';
+    });
+    const ids = store.conversations.map(entry => entry.id).filter(id => id !== old);
+    await assert.rejects(chat.pruneBefore('invalid-date'));
+    assert.equal(await chat.pruneBefore('2025-01-01T00:00:00Z'), 1);
+    assert.deepEqual(store.conversations.map(entry => entry.id), ids, 'only a finished, old, unpinned conversation without outstanding obligations is removed');
+    assert.equal(store.selected.id, selected); assert.equal(chat.view().activeConversationId, active);
+    assert.equal(existsSync(join(dir, 'attachments', attachment.id + '.source')), false);
+    assert.equal(existsSync(join(dir, 'attachments', attachment.id + '.text')), false);
+    assert.equal(readFileSync(join(dir, 'chat.json.bak'), 'utf8').includes(attachment.id), false);
+    assert.equal((await chat.files.inspectDocument(document.id, 0)).text, 'Privat referens');
+    await starts[1].callbacks.chatReply('Färdig');
+  }
+  {
     // A page the user shared: the host keeps the panel's mark, the chat model reads the page,
     // and neither a task nor a card gets its text, whichever backend runs them.
     const p = fixture(), applied = [];
@@ -148,6 +220,7 @@ try {
     assert.equal(plain.source, undefined, 'a file name never makes a page');
     const owner = p.chat.view().id;
     assert.equal(p.chat.files.isPage(owner, page.id), true); assert.equal(p.chat.files.isPage(owner, plain.id), false);
+    await assert.rejects(p.chat.manage({ action: 'chat-library-save', fileId: page.id, conversationId: owner }), /Delade sidor/);
     await p.chat.send({ id: randomUUID(), text: 'Starta ett uppdrag om ordern', fileIds: [page.id, plain.id] });
     const pageTurn = p.starts.at(-1);
     const read = await pageTurn.callbacks.chatFiles({ action: 'read', fileId: page.id, offset: 0, limit: 8000 });
@@ -267,6 +340,7 @@ try {
     const image = await images.chat.files.addHostFile(owner, { name: 'Godkännande shop.example 2026-11-03.jpg', bytes: jpeg, source: 'approval' });
     assert.deepEqual([image.status, image.source, image.kind, image.textChars, image.ocr], ['ready', 'approval', 'image', undefined, undefined], 'ready at once and never read as text');
     assert.deepEqual(images.chat.view().fileDrafts, [], 'never a draft the user could send');
+    await assert.rejects(images.chat.manage({ action: 'chat-library-save', fileId: image.id, conversationId: owner }), /godkännande/);
     const pieces = [];
     for (let offset = 0, total = 1; offset < total; offset += 192 * 1024) { const piece = await images.chat.files.approvalImage(owner, image.id, offset); total = piece.total; pieces.push(piece); }
     assert.equal(pieces.length, 3, 'about 400 000 base64 characters arrive in three pieces');

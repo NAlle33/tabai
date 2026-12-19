@@ -1,6 +1,7 @@
+import { fromWallMinute } from '../../shared/assistant-daily';
 import { modelContinuation, setContinuationBusy } from './assistant-model-continuation';
 import { assistantChatModel, assistantChatModelLabel } from '../../shared/assistant-chat';
-import { assistantInboxActive, assistantInboxStatus, assistantReminderAt, type AssistantItem, type AssistantWorkspace, type AssistantRun } from '../../shared/assistant';
+import { assistantNeedsNewMailCheck, assistantInboxActive, assistantInboxStatus, assistantReminderAt, type AssistantItem, type AssistantMailRow, type AssistantWorkspace, type AssistantRun } from '../../shared/assistant';
 import { assistantWebEnabled } from '../../shared/assistant-web';
 import { node } from './module-views';
 import { button, details, field, icon, iconButton, popover, senderLookup, sourceLink, timestamp, type AssistantAction } from './assistant-controls';
@@ -15,7 +16,9 @@ export interface AssistantPendingModule { id: string; title: string; question?: 
 /** Mejl's own pages: the inbox, one mail, the checks with their history, and the cases. */
 export type AssistantMailPage = 'inbox' | 'item' | 'runs' | 'cases';
 type MailTab = 'todo' | 'done';
-type Draft = { body: string; dirty: boolean; version: number; timer?: ReturnType<typeof setTimeout>; saving: boolean; message: string; failed: boolean };
+type MailRow = AssistantItem | AssistantMailRow;
+const MAIL_PAGE_SIZE = 10;
+type Draft = { baseRevision: number; body: string; dirty: boolean; version: number; timer?: ReturnType<typeof setTimeout>; saving: boolean; message: string; failed: boolean };
 type MailStart = NonNullable<ModuleView['mailStart']>;
 type MailModule = { id: string; title: string; start?: MailStart; runs: NonNullable<ModuleView['mailRuns']> };
 type MailLink = { module: MailModule; run: MailModule['runs'][number] } | { module: MailModule; start: MailStart; request: boolean };
@@ -34,6 +37,7 @@ export interface AssistantMailHooks {
   chatContext: (kind: 'item' | 'case', id: string, revision: number) => void;
   lookupSender: (itemId: string, revision: number) => void;
   openAccounts: () => void;
+  fetchItem?: (id: string) => Promise<AssistantItem | undefined>;
   /** The header's title and back button follow the page. */
   pageChanged: () => void;
 }
@@ -95,6 +99,12 @@ export class AssistantMailView {
   private disposed = false;
   private tab: MailTab = 'todo';
   private account = '';
+  private query = '';
+  private offset = 0;
+  private filteredTotal = 0;
+  private mailItem?: AssistantItem;
+  private requestedItem?: { id: string; revision: number };
+  private detailRequest = 0;
   private itemId?: string;
   private confirmAll = false;
   /**
@@ -116,8 +126,12 @@ export class AssistantMailView {
   private statusText = node('p', '', 'assistant-mail-status-text');
   private statusSentence = node('span', '', 'assistant-mail-status-sentence');
   private statusThreads = node('span', '', 'assistant-mail-status-threads');
+  private statusStage = node('p', '', 'assistant-mail-status-stage muted');
+  private statusModel = node('p', '', 'assistant-mail-status-model muted');
+  private coverageSummary = node('p', '', 'assistant-mail-coverage-summary muted');
   private statusActions = node('div', '', 'assistant-mail-status-actions');
   private statusKey = '';
+  private statusActionsKey = '';
   private alertRegion = node('div', '', 'assistant-mail-alert-region');
   private alerts = node('ul', '', 'assistant-mail-alerts');
   private alertsKey = '';
@@ -130,6 +144,8 @@ export class AssistantMailView {
   private tabButtons = {} as Record<MailTab, HTMLButtonElement>;
   private panels = {} as Record<MailTab, HTMLElement>;
   private filterLabel = node('label', '', 'assistant-mail-filter');
+  private searchInput = node('input');
+  private filters = node('div', '', 'assistant-mail-filters');
   private filter = node('select');
   private filterKey = '';
   private pager = node('div', '', 'assistant-item-pagination');
@@ -191,13 +207,21 @@ export class AssistantMailView {
     this.element.append(this.inbox, this.detail, this.runs, this.casesPage, this.toastRegion);
     this.element.addEventListener('keydown', event => this.onKey(event));
   }
-  private currentItem() { return this.page === 'item' ? this.workspace?.items.find(entry => entry.id === this.itemId) : undefined; }
+  private fullItem(id: string | undefined) {
+    const listed = this.workspace?.items.find(entry => entry.id === id);
+    const cached = this.mailItem?.id === id ? this.mailItem : undefined;
+    return cached && (!listed || cached.revision > listed.revision) ? cached : listed;
+  }
+  private currentItem() { return this.page === 'item' ? this.fullItem(this.itemId) : undefined; }
 
   private buildInbox() {
     const status = node('div', '', 'assistant-mail-status');
     // Only the sentence is live, and it is rebuilt only when its meaning changes. The thread count
     // changes on every poll, so it sits beside the sentence, outside the live region.
     this.statusSentence.setAttribute('aria-live', 'polite');
+    this.statusStage.setAttribute('aria-live', 'polite');
+    this.statusStage.setAttribute('aria-atomic', 'true');
+    this.coverageSummary.setAttribute('aria-live', 'polite');
     this.statusText.append(this.statusSentence, this.statusThreads);
     status.append(this.statusText, this.statusActions);
     // An account that needs the user is read out when its row appears, as the status used to say
@@ -226,10 +250,16 @@ export class AssistantMailView {
       event.preventDefault(); this.selectTab(next, true);
     });
     this.filter.name = 'mail-account';
-    this.filter.onchange = () => { this.account = this.filter.value; this.confirmAll = false; this.render(); };
+    const refilter = () => { this.offset = 0; this.confirmAll = false; this.render(); };
+    this.filter.onchange = () => { this.account = this.filter.value; refilter(); };
     this.filterLabel.append(node('span', 'Visa mejl från', 'visually-hidden'), this.filter);
+    this.searchInput.type = 'search'; this.searchInput.maxLength = 200;
+    this.searchInput.placeholder = 'Sök sparade mejl';
+    this.searchInput.setAttribute('aria-label', 'Sök sparade mejl efter avsändare eller ämne');
+    this.searchInput.oninput = () => { this.query = this.searchInput.value.trim().normalize('NFC').toLocaleLowerCase('sv-SE'); refilter(); };
+    this.filters.append(this.searchInput, this.filterLabel);
     this.pager.dataset.section = 'pages';
-    this.inbox.append(status, this.alertRegion, start, this.tablist, this.filterLabel, ...tabs.map(([key]) => this.panels[key]), this.pager);
+    this.inbox.append(status, this.statusStage, this.statusModel, this.coverageSummary, this.alertRegion, start, this.tablist, this.filters, ...tabs.map(([key]) => this.panels[key]), this.pager);
     this.selectTab('todo');
   }
   private buildDetail() {
@@ -324,20 +354,34 @@ export class AssistantMailView {
     const focused = document.activeElement, focusId = this.element.contains(focused) ? focused?.id : undefined;
     const selection = focused instanceof HTMLTextAreaElement ? [focused.selectionStart, focused.selectionEnd] as const : undefined;
     const opened = new Set([...this.element.querySelectorAll<HTMLDetailsElement>('details[open][data-keep]')].map(entry => entry.dataset.keep));
-    if (this.page === 'item' && !workspace.items.some(item => item.id === this.itemId)) { this.page = 'inbox'; this.itemId = undefined; this.confirmSend = undefined; this.hooks.pageChanged(); }
+    if (this.page === 'item' && !(workspace.mailRows ?? workspace.items).some(item => item.id === this.itemId)) { this.page = 'inbox'; this.itemId = undefined; this.confirmSend = undefined; this.hooks.pageChanged(); }
     this.inbox.hidden = this.page !== 'inbox'; this.detail.hidden = this.page !== 'item'; this.runs.hidden = this.page !== 'runs'; this.casesPage.hidden = this.page !== 'cases';
     this.placeToast();
     this.renderStatus(); this.renderAlerts(); this.renderStartMenu(); this.renderFilter();
-    const visible = (item: AssistantItem) => !this.account || item.accountId === this.account;
-    const active = workspace.items.filter(item => assistantInboxActive(item) && visible(item));
+    const visible = (item: MailRow) => (!this.account || item.accountId === this.account)
+      && (!this.query || [item.title, item.sender].some(text => text?.normalize('NFC').toLocaleLowerCase('sv-SE').includes(this.query)));
+    const matching = (workspace.mailRows ?? workspace.items).filter(visible);
+    const active = matching.filter(assistantInboxActive), done = matching.filter(item => !assistantInboxActive(item));
     const needs = active.filter(item => assistantInboxStatus(item) !== 'info'), info = active.filter(item => assistantInboxStatus(item) === 'info');
-    this.renderTodo(needs, info);
-    this.renderDone(workspace.items.filter(item => !assistantInboxActive(item) && visible(item)));
-    this.renderTabs(needs.length + Number(workspace.current?.status === 'waiting' && !!workspace.current.question) + this.pending.length);
+    this.filteredTotal = this.tab === 'todo' ? active.length : done.length;
+    this.offset = Math.min(this.offset, Math.floor(Math.max(0, this.filteredTotal - 1) / MAIL_PAGE_SIZE) * MAIL_PAGE_SIZE);
+    const page = (rows: MailRow[], tab: MailTab) => workspace.mailRows && this.tab === tab ? rows.slice(this.offset, this.offset + MAIL_PAGE_SIZE) : rows;
+    const todoPage = page([...needs, ...info], 'todo');
+    this.renderTodo(todoPage.filter(item => assistantInboxStatus(item) !== 'info'), todoPage.filter(item => assistantInboxStatus(item) === 'info'));
+    this.renderDone(page(done, 'done'));
+    this.renderTabs(needs.length + Number(workspace.current?.status === 'waiting' && !!workspace.current.question) + (this.query ? 0 : this.pending.length));
     this.renderPager();
     this.cases.update(workspace);
     const item = this.currentItem();
     if (item) this.renderDetail(item);
+    const row = this.page === 'item' ? workspace.mailRows?.find(entry => entry.id === this.itemId) : undefined;
+    if (row && this.hooks.fetchItem && (!item || row.revision > item.revision) && (this.requestedItem?.id !== row.id || this.requestedItem.revision !== row.revision)) {
+      this.requestedItem = { id: row.id, revision: row.revision };
+      void this.hooks.fetchItem(row.id).then(fresh => {
+        if (!fresh || this.itemId !== fresh.id || fresh.revision < row.revision || this.disposed) return;
+        this.mailItem = fresh; this.render();
+      }).catch(() => this.showToast('Det sparade mejlet kunde inte uppdateras.'));
+    }
     this.renderProgress(); this.renderShortcuts(); this.renderHistory();
     this.element.querySelectorAll<HTMLDetailsElement>('details[data-keep]').forEach(entry => { if (opened.has(entry.dataset.keep)) entry.open = true; });
     if (focusId && !this.element.contains(document.activeElement)) {
@@ -357,6 +401,33 @@ export class AssistantMailView {
     const latest = Object.values(lastChecks).sort((first, second) => Date.parse(second) - Date.parse(first))[0];
     type Line = { text: string; at?: string; tone?: 'danger' | 'attention'; action?: 'setup' | 'stop' | 'resume' | 'why' };
     let line: Line;
+    const activity = run?.status === 'running' ? run.activity : undefined;
+    const label = activity?.accountId ? settings.accounts.find(account => account.id === activity.accountId)?.label : undefined;
+    const step = activity?.stage === 'reading' && activity.area ? `Läser ${activity.area === 'sent' ? 'Skickat' : 'Inkorgen'}`
+      : activity && stageLabels[activity.stage].replace(/^./, char => char.toLocaleUpperCase('sv-SE'));
+    const stage = step ? `${step}${label ? ` i ${label}` : ''}` : '';
+    if (this.statusStage.textContent !== stage) this.statusStage.textContent = stage;
+    this.statusStage.hidden = !stage;
+    const model = run?.task === 'check-mail' ? run.model ?? (run.agent ? assistantChatModel(run.agent) : undefined) : undefined;
+    const modelText = model ? `${model.startsWith('local:') ? 'Lokalt på den här datorn' : 'Molnmodell'} · ${assistantChatModelLabel(model)}` : '';
+    if (this.statusModel.textContent !== modelText) this.statusModel.textContent = modelText;
+    this.statusModel.hidden = !modelText;
+    const coverage = run?.task === 'check-mail' ? run.coverage : [];
+    const facts = coverage.flatMap(entry => entry.mail ?? []);
+    const undated = facts.reduce((count, item) => count + item.undated, 0), attachments = facts.reduce((count, item) => count + item.unreadAttachments, 0);
+    const remaining = facts.reduce((count, item) => count + item.remaining, 0), folders = facts.reduce((count, item) => count + item.unreadFolders.length, 0);
+    const limited = undated > 0 || attachments > 0 || facts.some(item => item.inventory === 'unparsed');
+    const checked = coverage.filter(item => item.status === 'checked').length;
+    const coverageText = coverage.length && (facts.length || run?.status === 'running') ? [
+      `${checked} av ${coverage.length} konton klara`,
+      ...(remaining ? [`${remaining} mejl återstår`] : []),
+      ...(undated ? [`${undated} mejl utan läsbart datum`] : []),
+      ...(attachments ? [`${attachments} trådar med olästa bilagor`] : []),
+      ...(folders ? [`${folders} ${folders === 1 ? 'mapp' : 'mappar'} återstår`] : []),
+      ...(facts.some(item => item.inventory === 'unparsed') ? ['Inkorgslistan kunde inte läsas för alla konton'] : []),
+    ].join(' · ') : '';
+    if (this.coverageSummary.textContent !== coverageText) this.coverageSummary.textContent = coverageText;
+    this.coverageSummary.hidden = !coverageText;
     // Outside the live sentence and its key: a new count is shown, never read out on its own.
     this.statusThreads.textContent = enabled && run?.status === 'running' ? ` · ${run.activity?.reviewedThreads ?? 0} trådar bedömda och sparade` : '';
     if (!enabled) line = { text: 'Lägg till ett mejlkonto för att komma igång.', action: 'setup' };
@@ -368,30 +439,42 @@ export class AssistantMailView {
     else if (run.status === 'failed') line = { text: 'Kontrollen kunde inte slutföras.', tone: 'danger', action: 'why' };
     else if (run.task === 'send') line = latest ? { text: 'Kollat', at: latest } : { text: 'Svaret är skickat.' };
     else if (run.coverage.some(entry => entry.status !== 'checked')) line = { text: 'Kontrollen är delvis klar.', action: 'why' };
+    else if (limited) line = { text: 'Kollat med begränsningar', tone: 'attention', action: 'why' };
     // Every task except a send reads the mailboxes, so the row says when mail was last checked.
     // Accounts that need the user get their own red rows; coverage and history sit under ⋯.
     else line = { text: 'Kollat', at: run.updatedAt };
     // Replies still open for mail that had already been opened: the check's one extra fact.
-    const opened = line.text === 'Kollat' || line.text === 'Kontrollen är delvis klar.' ? this.workspace!.openedUnanswered ?? 0 : 0;
+    const opened = ['Kollat', 'Kontrollen är delvis klar.', 'Kollat med begränsningar'].includes(line.text) ? this.workspace!.openedUnanswered ?? 0 : 0;
     const key = JSON.stringify([line, line.at ? when(line.at, zone) : '', opened]);
-    if (key === this.statusKey) return;
-    this.statusKey = key;
-    this.statusSentence.replaceChildren(line.text);
-    if (line.at) this.statusSentence.append(' ', moment(line.at, zone));
-    if (opened) this.statusSentence.append(` · ${opened} mejl du öppnat men inte svarat på`);
-    if (line.tone) this.statusText.dataset.tone = line.tone; else delete this.statusText.dataset.tone;
+    if (key !== this.statusKey) {
+      this.statusKey = key;
+      this.statusSentence.replaceChildren(line.text);
+      if (line.at) this.statusSentence.append(' ', moment(line.at, zone));
+      if (opened) this.statusSentence.append(` · ${opened} mejl du öppnat men inte svarat på`);
+      if (line.tone) this.statusText.dataset.tone = line.tone; else delete this.statusText.dataset.tone;
+    }
+    const resumable = run?.task === 'check-mail' && (run.status === 'review' || run.status === 'failed') && run.coverage.some(entry => entry.status !== 'checked')
+      && !run.question && !runHelps(run).length && run.externalEffect !== 'possible' && run.canContinue !== false;
+    const newCheck = run && assistantNeedsNewMailCheck(run);
+    const actionsKey = JSON.stringify([line.action, resumable, newCheck, run?.id]);
+    if (this.statusActionsKey === actionsKey) return;
+    this.statusActionsKey = actionsKey;
+    const hadFocus = this.statusActions.contains(document.activeElement);
     this.statusActions.replaceChildren();
     if (line.action === 'setup') {
       const setup = node('div', '', 'assistant-setup'); setup.dataset.setup = 'accounts';
       setup.append(button('Lägg till ett mejlkonto', () => this.hooks.openAccounts(), 'quiet'));
       this.statusActions.append(setup);
     }
-    if (line.action === 'stop') this.statusActions.append(button('Stoppa', () => void this.act('stop'), 'quiet'));
-    if (line.action === 'resume') this.statusActions.append(button('Fortsätt', () => void this.act('resume'), 'quiet'));
+    if (line.action === 'stop') this.statusActions.append(button('Stoppa', () => void this.act('stop'), 'primary'));
+    if (newCheck && (line.action === 'resume' || resumable)) this.statusActions.append(button('Ny kontroll', () => void this.act('start', { task: 'check-mail' }), 'primary'));
+    else if (line.action === 'resume') this.statusActions.append(button('Fortsätt', () => void this.act('resume'), 'primary'));
+    else if (resumable) this.statusActions.append(button('Fortsätt saknade delar', () => void this.act('resume', { runId: run.id }), 'primary'));
     if (line.action === 'why') {
       const why = button('Visa varför', () => this.showRuns(false, why), 'quiet'); why.dataset.runDetails = 'true';
       this.statusActions.append(why);
     }
+    if (hadFocus) (this.statusActions.querySelector<HTMLButtonElement>('button') ?? this.checkButton).focus({ preventScroll: true });
   }
   /**
    * One red row per account that needs the user, with Åtgärda. A login or another gap in the
@@ -417,6 +500,7 @@ export class AssistantMailView {
         if (row.open) void this.act('open', { accountId: row.account });
         else { this.helpAccount = row.help ? row.account : undefined; this.showRuns(false, fix); }
       }, 'assistant-mail-alert-action');
+      fix.id = `${this.ns}-mail-status-${row.account}`;
       entry.dataset.alertAccount = row.account;
       entry.dataset.tone = row.tone;
       fix.setAttribute('aria-label', `${row.tone === 'danger' ? 'Åtgärda' : 'Visa status'}: ${row.text}`); fix.dataset.alertAction = row.help ? 'help' : row.open ? 'open' : 'status';
@@ -467,28 +551,29 @@ export class AssistantMailView {
     }
   }
   private selectTab(key: MailTab, focus = false) {
-    if (this.tab !== key) this.confirmAll = false;
+    const changed = this.tab !== key;
+    if (changed) { this.confirmAll = false; this.offset = 0; }
     this.tab = key;
     for (const [entry] of tabs) {
       const selected = entry === key, tab = this.tabButtons[entry];
       tab.setAttribute('aria-selected', String(selected)); tab.tabIndex = selected ? 0 : -1; this.panels[entry].hidden = !selected;
     }
-    if (this.workspace) { this.renderFilter(); this.renderPager(); }
+    if (changed && this.workspace) this.render();
     if (focus) this.tabButtons[key].focus();
   }
-  private renderTodo(needs: AssistantItem[], info: AssistantItem[]) {
+  private renderTodo(needs: MailRow[], info: MailRow[]) {
     const panel = this.panels.todo, run = this.workspace!.current;
     panel.replaceChildren();
     const waiting = run?.status === 'waiting' && !!run.question;
     if (waiting) panel.append(this.question(run.questionId || run.id, run.question!, { questionId: run.questionId || run.id }, 'Tabai behöver veta en sak för att fortsätta.'));
     const list = node('ul', '', 'assistant-mail-list'); list.setAttribute('aria-label', 'Behöver dig');
-    for (const pending of this.pending.filter(entry => entry.question)) list.append(this.pendingRow(pending));
+    for (const pending of this.pending.filter(entry => !this.query && entry.question)) list.append(this.pendingRow(pending));
     for (const item of needs) list.append(this.row(item, true));
-    for (const pending of this.pending.filter(entry => !entry.question)) list.append(this.pendingRow(pending));
+    for (const pending of this.pending.filter(entry => !this.query && !entry.question)) list.append(this.pendingRow(pending));
     if (list.childElementCount) panel.append(list);
     if (info.length) panel.append(this.infoGroup(info));
     if (!list.childElementCount && !info.length && !waiting) {
-      const empty = this.account ? 'Inget från det här kontot väntar på dig.'
+      const empty = this.query ? 'Inga sparade mejl matchar sökningen.' : this.account ? 'Inget från det här kontot väntar på dig.'
         : run?.status === 'running' ? 'Tabai går igenom dina mejl. Det som behöver dig visas här efter hand.'
         : run?.status === 'failed' ? 'Kontrollen kunde inte slutföras, så listan kan sakna mejl.'
         : run?.status === 'paused' ? 'Kontrollen är pausad. Fortsätt när du vill.'
@@ -496,14 +581,14 @@ export class AssistantMailView {
       panel.append(node('p', empty, 'assistant-empty assistant-mail-empty'));
     }
   }
-  private infoGroup(info: AssistantItem[]) {
+  private infoGroup(info: MailRow[]) {
     const group = node('section', '', 'assistant-mail-group'), head = node('div', '', 'assistant-mail-group-head');
     group.dataset.group = 'info'; group.setAttribute('aria-labelledby', `${this.ns}-info-title`);
     const title = node('h3', 'För kännedom'); title.id = `${this.ns}-info-title`;
     title.append(node('span', ` · ${info.length}`, 'muted'));
     head.append(title);
     if (info.length > 1) {
-      const all = button('Klar för alla', () => { this.confirmAll = true; this.render(); this.panels.todo.querySelector<HTMLElement>('[data-done-all-confirm]')?.focus(); }, 'quiet assistant-mail-all');
+      const all = button(this.workspace?.mailRows && this.filteredTotal > MAIL_PAGE_SIZE ? 'Klar på sidan' : 'Klar för alla', () => { this.confirmAll = true; this.render(); this.panels.todo.querySelector<HTMLElement>('[data-done-all-confirm]')?.focus(); }, 'quiet assistant-mail-all');
       all.dataset.doneAll = 'true'; all.setAttribute('aria-label', `Klar för alla ${info.length} mejl för kännedom`);
       head.append(all);
     } else this.confirmAll = false;
@@ -521,14 +606,28 @@ export class AssistantMailView {
     group.append(list); return group;
   }
   private cancelConfirm() { this.confirmAll = false; this.render(); this.panels.todo.querySelector<HTMLElement>('[data-done-all]')?.focus(); }
-  private renderDone(items: AssistantItem[]) {
+  private renderDone(items: MailRow[]) {
     const panel = this.panels.done; panel.replaceChildren();
-    if (!items.length) { panel.append(node('p', 'Här hamnar mejl du är klar med, har skickat svar på eller vill bli påmind om.', 'assistant-empty assistant-mail-empty')); return; }
+    if (!items.length) { panel.append(node('p', this.query ? 'Inga sparade mejl matchar sökningen.' : 'Här hamnar mejl du är klar med, har skickat svar på eller vill bli påmind om.', 'assistant-empty assistant-mail-empty')); return; }
     const list = node('ul', '', 'assistant-mail-list'); list.setAttribute('aria-label', 'Klart');
     for (const item of items) list.append(this.row(item, false));
     panel.append(list);
   }
   private renderPager() {
+    if (this.workspace!.mailRows) {
+      this.pager.replaceChildren();
+      this.pager.hidden = this.filteredTotal <= MAIL_PAGE_SIZE;
+      this.pager.dataset.itemPage = String(this.offset);
+      if (this.pager.hidden) return;
+      this.pager.append(node('p', `Visar ${this.offset + 1}–${Math.min(this.offset + MAIL_PAGE_SIZE, this.filteredTotal)} av ${this.filteredTotal} mejl i ${this.tab === 'todo' ? 'Att göra' : 'Klart'}`, 'muted'));
+      const actions = node('div', '', 'assistant-actions');
+      for (const [label, delta, blocked] of [['Föregående', -MAIL_PAGE_SIZE, this.offset === 0], ['Nästa', MAIL_PAGE_SIZE, this.offset + MAIL_PAGE_SIZE >= this.filteredTotal]] as const) {
+        const control = button(label, () => { this.offset += delta; this.confirmAll = false; this.render(); }, 'quiet');
+        control.id = `${this.ns}-mail-page-${delta}`; control.dataset.blocked = String(blocked); actions.append(control);
+      }
+      this.pager.append(actions);
+      return;
+    }
     const page = this.workspace!.itemPage, items = this.workspace!.items;
     this.pager.replaceChildren(); this.pager.hidden = !page;
     if (!page) { delete this.pager.dataset.itemPage; return; }
@@ -544,9 +643,9 @@ export class AssistantMailView {
   private async changeItemPage(offset: number) {
     if (await this.flushDrafts()) await this.act('history', { offset: String(offset) });
   }
-  private statusOf(item: AssistantItem) { return assistantMailStatus(item, this.workspace!.settings.timezone); }
+  private statusOf(item: MailRow) { return assistantMailStatus(item, this.workspace!.settings.timezone); }
   private chip(status: Status) { const chip = node('span', status.label, 'assistant-mail-chip'); chip.dataset.status = status.key; return chip; }
-  private row(item: AssistantItem, active: boolean) {
+  private row(item: MailRow, active: boolean) {
     const accounts = this.workspace!.settings.accounts, account = accounts.find(entry => entry.id === item.accountId);
     const entry = node('li', '', 'assistant-mail-entry'), status = this.statusOf(item);
     entry.dataset.itemId = item.id; entry.dataset.status = status.key;
@@ -581,7 +680,19 @@ export class AssistantMailView {
   }
 
   // One mail
-  private openItem(id: string) {
+  async openItem(id: string) {
+    const request = ++this.detailRequest;
+    if (!this.fullItem(id) && this.hooks.fetchItem) {
+      try {
+        const item = await this.hooks.fetchItem(id);
+        if (request !== this.detailRequest || this.disposed || this.page !== 'inbox' || !this.element.getClientRects().length) return;
+        if (!item || !(this.workspace?.mailRows ?? this.workspace?.items)?.some(row => row.id === id)) throw new Error('Mejlet saknas.');
+        this.mailItem = item;
+      } catch {
+        if (request === this.detailRequest) this.showToast('Det sparade mejlet kunde inte öppnas.');
+        return;
+      }
+    }
     this.listScroll = document.scrollingElement?.scrollTop ?? 0;
     if (this.itemId !== id) this.evidenceFor = undefined;
     this.itemId = id; this.page = 'item'; this.confirmSend = undefined; this.detailMenuKey = ''; this.remindKey = '';
@@ -593,6 +704,7 @@ export class AssistantMailView {
   private leavePage(focusItem?: string) {
     const wasItem = this.page === 'item';
     this.page = 'inbox'; this.itemId = undefined; this.confirmSend = undefined; this.evidenceFor = undefined;
+    this.mailItem = undefined; this.requestedItem = undefined; this.detailRequest++;
     this.detailPopover.close(); this.remindPopover.close();
     this.render(); this.hooks.pageChanged();
     if (wasItem && document.scrollingElement) document.scrollingElement.scrollTop = this.listScroll;
@@ -614,7 +726,7 @@ export class AssistantMailView {
     const index = rows.indexOf(id);
     return index < 0 ? undefined : rows[index + 1] ?? rows[index - 1];
   }
-  private latest(item: AssistantItem) { return this.workspace!.items.find(entry => entry.id === item.id) ?? item; }
+  private latest(item: AssistantItem) { return this.fullItem(item.id) ?? item; }
   private renderDetail(item: AssistantItem) {
     const { settings, current } = this.workspace!, status = this.statusOf(item), card = assistantMailCard(item);
     const accountLabel = settings.accounts.find(entry => entry.id === item.accountId)?.label || item.accountId;
@@ -838,8 +950,18 @@ export class AssistantMailView {
     this.remindKey = key; this.remindMenu.replaceChildren(node('p', 'Påminn mig', 'assistant-menu-title'));
     for (const [at, label] of reminders) {
       const control = menuItem(label, when(assistantReminderAt(new Date(), zone, at), zone), () => { this.remindPopover.close(); void this.snooze(item, at); });
-      control.dataset.mailAction = `snooze-${at}`; this.remindMenu.append(control);
+      control.dataset.mailAction = 'snooze-'+at; this.remindMenu.append(control);
     }
+    const custom = node('input'); custom.type='datetime-local'; custom.required=true;
+    custom.setAttribute('aria-label','Datum och tid i '+zone);
+    const choose = menuItem('Påminn vid vald tid','Datum och tid',()=>{
+      const until=fromWallMinute(custom.value,zone);
+      custom.setCustomValidity(!until || Date.parse(until)<=Date.now()?'Välj en giltig framtida tid i '+zone+'.':'');
+      if (!custom.reportValidity() || !until) return;
+      this.remindPopover.close(); void this.snooze(item,{until});
+    });
+    choose.dataset.mailAction='snooze-custom';
+    this.remindMenu.append(node('p','Egen tid · '+zone,'muted'),custom,choose);
   }
   /** ⋯ on a mail: the original, Tabai's quotes, the sender, a chat, what Tabai learns, and Flytta tillbaka. */
   private renderDetailMenu(item: AssistantItem) {
@@ -858,6 +980,10 @@ export class AssistantMailView {
       original.addEventListener('click', () => this.detailPopover.close());
       this.detailMenu.append(original);
     }
+    if (this.workspace?.daily) entry('Sammanfatta tråden','Beslut, obesvarade frågor och nästa steg',async()=>{
+      if (!await this.flushDrafts()) return;
+      if (await this.act('correct',{action:'thread-summary',itemId:item.id,revision:String(this.latest(item).revision)})) this.show('run');
+    },{mailAction:'summary'});
     entry(showing ? 'Dölj vad Tabai läste' : 'Visa vad Tabai läste', 'Citaten Tabai byggde förslaget på', () => this.toggleEvidence(item.id), { mailAction: 'evidence' });
     const lookup = senderLookup(item.recipient || item.sender, true, webOff, close(() => this.hooks.lookupSender(item.id, this.latest(item).revision)));
     lookup.querySelector('button')!.className = 'assistant-menu-item';
@@ -886,8 +1012,9 @@ export class AssistantMailView {
    */
   private renderCompose(task: HTMLElement, item: AssistantItem, running: boolean, sendable: boolean) {
     let draft = this.drafts.get(item.id);
-    if (!draft) { draft = { body: item.draft || '', dirty: false, version: 0, saving: false, message: '', failed: false }; this.drafts.set(item.id, draft); }
-    if (!draft.dirty && !draft.saving) draft.body = item.draft || '';
+    if (!draft) { draft = { baseRevision: item.revision, body: item.draft || '', dirty: false, version: 0, saving: false, message: '', failed: false }; this.drafts.set(item.id, draft); }
+    if (!draft.dirty && !draft.saving) { draft.body = item.draft || ''; draft.baseRevision = item.revision; }
+    const conflict = draft.dirty && !draft.saving && draft.baseRevision !== item.revision;
     const state = draft, box = node('div', '', 'assistant-mail-compose');
     const to = node('p', item.recipient ? `Till: ${item.recipient}` : sendable ? 'Till: mottagaren saknas i mejlet' : 'Tabais förslag', 'assistant-mail-to');
     const label = node('label', sendable ? 'Ditt svar' : 'Tabais förslag', 'visually-hidden'), editor = node('textarea');
@@ -895,13 +1022,41 @@ export class AssistantMailView {
     label.htmlFor = editor.id; editor.setAttribute('aria-describedby', to.id);
     if (item.replyFrom) box.append(node('p', `Från: ${item.replyFrom}`, 'assistant-mail-to'));
     box.append(to, label, editor);
+    if (this.workspace?.daily && (item.originalDraft || item.draft && !item.draftEdited)) {
+      const original=item.originalDraft ?? item.draft!;
+      const changes=details('Jämför med AI-utkastet','diff-'+item.id);
+      const comparison=node('p','','assistant-draft-diff');
+      const learn=button('Godkänn redigeringen och lär in skrivstil',async()=>{
+        if (!await this.flushDrafts()) return;
+        const current=this.latest(item);
+        if (current.draft!==editor.value) return;
+        if (await this.act('correct',{action:'daily-learn',itemId:item.id,revision:String(current.revision)})) this.showToast('Skrivstilen kan granskas och raderas i Sedan sist.');
+      });
+      const update=()=>{ changes.hidden=original===editor.value; learn.hidden=!this.workspace?.daily || !editor.value.trim(); showDraftDiff(comparison,original,editor.value); };
+      changes.append(comparison,node('p','Bara skrivmönster sparas. Granska eller radera dem i Sedan sist.','muted'),learn);
+      editor.addEventListener('input',update); update(); box.append(changes);
+    }
     const receipt = node('p', state.message, 'muted assistant-draft-status'); receipt.setAttribute('role', 'status');
-    // Saving is automatic; the button is offered only to try again after a failed save.
-    const save = button('Spara utkast', () => void this.saveDraft(item.id), 'quiet'); save.hidden = !state.failed;
+    const save = button('Spara utkast', () => void this.saveDraft(item.id), 'quiet'); save.hidden = !state.failed || conflict;
     task.append(box, receipt, save);
+    if (conflict) {
+      clearTimeout(state.timer);
+      receipt.textContent = 'Utkastet har ändrats på annat håll. Din text finns kvar i fältet.';
+      const other = details('Visa det sparade utkastet', 'draft-' + item.id);
+      other.append(node('p', item.draft || 'Tomt utkast', 'module-summary'));
+      const actions = node('div', '', 'assistant-actions');
+      actions.append(button('Behåll det sparade', () => { this.dropDraft(item.id); this.render(); }),
+        button('Ersätt med min text', () => {
+          // Authorization applies only to the revision displayed alongside the local edit.
+          state.baseRevision = item.revision;
+          void this.saveDraft(item.id);
+        }));
+      task.append(other, actions);
+    }
     let sync = () => {};
     editor.oninput = () => {
       state.body = editor.value; state.dirty = true; state.failed = false; state.version++; state.message = 'Ändringar sparas…';
+      if (conflict) { sync(); return; }
       receipt.textContent = state.message; save.hidden = true;
       clearTimeout(state.timer); state.timer = setTimeout(() => void this.saveDraft(item.id), 600);
       // Changed text closes "Skicka till …?": the question was about the text before the change.
@@ -913,7 +1068,7 @@ export class AssistantMailView {
     const status = node('p', '', 'muted assistant-approval-status'); status.id = `${this.ns}-approval-status`;
     // The same conditions as the host's send; while an edit is saving the text sent would not be the text shown.
     const blocked = () => !!item.question || !item.recipient || !accountOn || !replyKind(item) || !state.body.trim() || running || state.dirty || state.saving || state.failed;
-    const reason = () => (state.dirty || state.saving) && !state.failed ? 'Sparar utkastet…'
+    const reason = () => conflict ? '' : (state.dirty || state.saving) && !state.failed ? 'Sparar utkastet…'
       : state.failed ? ''
       : !item.recipient ? 'Mottagaren saknas i mejlet, så svaret kan inte skickas härifrån.'
       : !accountOn ? 'Kontot är avstängt. Slå på det under Inställningar → Mejlkonton.'
@@ -954,7 +1109,7 @@ export class AssistantMailView {
   }
   /** Skicka in the card's confirmation: one send action, never a second one for the same mail. */
   private async send(itemId: string, control: HTMLButtonElement) {
-    const state = this.drafts.get(itemId), current = this.workspace!.items.find(candidate => candidate.id === itemId);
+    const state = this.drafts.get(itemId), current = this.fullItem(itemId);
     if (control.disabled || !state || !current || this.sending.has(itemId)) return;
     const approved = state.body; clearTimeout(state.timer);
     this.sending.add(itemId);
@@ -978,13 +1133,16 @@ export class AssistantMailView {
     if (notice) this.showToast(notice);
   }
   private async saveDraft(itemId: string) {
-    const state = this.drafts.get(itemId), item = this.workspace?.items.find(candidate => candidate.id === itemId);
+    const state = this.drafts.get(itemId), item = this.fullItem(itemId);
     if (!state || !state.dirty || state.saving || this.disposed) return true;
     // A mail sent, done or gone meanwhile takes no draft; holding the text would block leaving it.
     if (item?.status !== 'open') { this.dropDraft(itemId, 'Mejlet är inte längre öppet, så ändringen i svaret sparades inte.'); return true; }
+    if (state.baseRevision !== item.revision) { this.render(); return false; }
     if (this.busy) { state.timer = setTimeout(() => void this.saveDraft(itemId), 350); return false; }
     const version = state.version, body = state.body; state.saving = true; state.failed = false; state.message = 'Sparar utkast…';
-    const ok = await this.act('correct', { action: 'draft', itemId, revision: String(item.revision), body }); state.saving = false;
+    const ok = await this.act('correct', { action: 'draft', itemId, revision: String(state.baseRevision), body }); state.saving = false;
+    // The host increments once for this write. A later poll may already include another editor's change.
+    if (ok) state.baseRevision++;
     if (ok && version === state.version) { state.dirty = false; state.message = 'Utkastet är sparat.'; }
     else if (!ok) { state.failed = true; state.message = 'Utkastet kunde inte sparas. Texten finns kvar. Välj Spara utkast för att försöka igen.'; }
     if (ok && state.dirty) { state.message = 'Ändringar sparas…'; clearTimeout(state.timer); state.timer = setTimeout(() => void this.saveDraft(itemId), 350); }
@@ -992,25 +1150,25 @@ export class AssistantMailView {
   }
 
   // Actions on mail
-  private async markDone(item: AssistantItem) {
+  private async markDone(item: MailRow) {
     if (!await this.flushDrafts()) return;
     const next = this.neighbour(item.id);
-    const ok = await this.act('correct', { action: 'dismiss', itemId: item.id, revision: String(this.latest(item).revision) });
+    const ok = await this.act('correct', { action: 'dismiss', itemId: item.id, revision: String(this.mailRow(item.id)?.revision ?? item.revision) });
     if (!ok) return;
     this.offerUndo(item.id, `Klar: ${item.title}`);
     this.afterRemoval(next);
   }
-  private async markAllDone(info: AssistantItem[]) {
+  private async markAllDone(info: MailRow[]) {
     this.confirmAll = false;
-    const items = info.map(item => this.latest(item)).filter(item => item.status === 'open');
+    const items = info.map(item => this.mailRow(item.id) ?? item).filter(item => item.status === 'open');
     const ok = await this.act('correct', { action: 'dismiss-many', items: JSON.stringify(items.map(({ id, revision }) => ({ id, revision }))) });
     if (!ok) { this.render(); return; }
     this.showToast(`${items.length} mejl för kännedom är markerade som klara.`);
     this.focusRow(this.panels.todo.querySelector<HTMLElement>('.assistant-mail-row')?.id.slice(`${this.ns}-row-`.length));
   }
-  private async snooze(item: AssistantItem, at: 'tomorrow' | 'next-week') {
+  private async snooze(item: AssistantItem, at: 'tomorrow' | 'next-week' | {until:string}) {
     if (!await this.flushDrafts()) return;
-    const zone = this.workspace!.settings.timezone, until = assistantReminderAt(new Date(), zone, at);
+    const zone = this.workspace!.settings.timezone, until = typeof at==='string'?assistantReminderAt(new Date(), zone, at):at.until;
     const next = this.neighbour(item.id);
     const ok = await this.act('correct', { action: 'snooze', itemId: item.id, revision: String(this.latest(item).revision), until });
     if (!ok) return;
@@ -1038,18 +1196,19 @@ export class AssistantMailView {
     else this.focusRow(next);
   }
   private offerUndo(id: string, text: string) {
-    const saved = this.workspace!.items.find(entry => entry.id === id);
+    const saved = this.mailRow(id);
     if (saved?.status !== 'dismissed') { this.showToast(text); return; }
     const revision = saved.revision;
     this.showToast(text, () => { this.clearToast(); void this.reopen(id, revision); });
   }
+  private mailRow(id: string) { return (this.workspace!.mailRows ?? this.workspace!.items).find(entry => entry.id === id); }
   /**
    * Back to Att göra at the given revision only. A mail that changed since then is not reopened
    * blindly: the host refuses the older revision, and the user is told to look at it again.
    */
   private async reopen(id: string, revision: number) {
     const stale = 'Mejlet har ändrats sedan dess och flyttades inte tillbaka. Öppna det och titta igen.';
-    const saved = this.workspace!.items.find(entry => entry.id === id);
+    const saved = this.mailRow(id);
     if (saved?.status !== 'dismissed' || saved.revision !== revision) { this.showToast(stale); return; }
     if (!await this.act('correct', { action: 'reopen', itemId: id, revision: String(revision) })) {
       this.showToast('Mejlet flyttades inte tillbaka. Det kan ha ändrats under tiden, så öppna det och försök igen.');
@@ -1135,15 +1294,23 @@ export class AssistantMailView {
         else block.append(node('p', run.summary, 'module-summary'));
       }
       const actions = node('div', '', 'assistant-actions');
-      if (active) actions.append(button('Stoppa uppdraget', () => void this.act('stop')));
-      if (run.status === 'paused' && run.task !== 'send' && run.externalEffect !== 'possible') actions.append(button('Fortsätt uppdraget', () => void this.act('resume'), 'primary'));
+      const progressButton = (id: string, label: string, action: () => void, className?: string) => {
+        const control = button(label, action, className); control.id = `${this.ns}-progress-${run.id}-${id}`; return control;
+      };
+      if (active) actions.append(progressButton('stop', 'Stoppa uppdraget', () => void this.act('stop')));
+      const newCheck = assistantNeedsNewMailCheck(run);
+      if (run.status === 'paused' && run.task !== 'send' && run.externalEffect !== 'possible') actions.append(newCheck
+        ? progressButton('start', 'Ny kontroll', () => void this.act('start', { task: 'check-mail' }), 'primary')
+        : progressButton('resume', 'Fortsätt uppdraget', () => void this.act('resume'), 'primary'));
       const hasGaps = run.status === 'failed' || run.coverage.some(item => gaps.includes(item.status)) || !!run.help;
       if (!selectedHelp && run.externalEffect !== 'possible' && run.task !== 'send' && (run.status === 'review' || run.status === 'failed' || (run.status === 'waiting' && !!run.help)) && !run.question && hasGaps) {
-        actions.append(button(run.status === 'waiting' && run.help ? 'Fortsätt efter hjälpen' : 'Fortsätt saknade delar', () => void this.act('resume'), 'primary'));
+        if (newCheck) actions.append(progressButton('start', 'Ny kontroll', () => void this.act('start', { task: 'check-mail' }), 'primary'));
+        else actions.append(progressButton('resume', run.status === 'waiting' && run.help ? 'Fortsätt efter hjälpen' : 'Fortsätt saknade delar', () => void this.act('resume'), 'primary'));
       }
+      this.showWorkButton.id = `${this.ns}-progress-${run.id}-show`;
       if (!selectedHelp || run.status === 'running') actions.append(this.showWorkButton); block.append(actions);
       if (run.model || run.agent) block.append(node('p', `Modell: ${assistantChatModelLabel(run.model ?? assistantChatModel(run.agent))}`, 'muted'));
-      if (run.externalEffect === 'none' && run.status !== 'running' && run.task !== 'send' && (run.status === 'paused' || hasGaps) && !run.question) {
+      if (!newCheck && run.externalEffect === 'none' && run.status !== 'running' && run.task !== 'send' && (run.status === 'paused' || hasGaps) && !run.question) {
         const continuationId = `${run.id}:${selectedHelp?.accountId ?? ''}`;
         if (this.continuationControl?.id !== continuationId) this.continuationControl = { id: continuationId, element: modelContinuation(run.model ?? assistantChatModel(run.agent ?? settings.agent), this.busy, model => this.act('resume', { runId: run.id, model, ...(selectedHelp ? { helpAccountId: selectedHelp.accountId } : {}) })) };
         block.append(this.continuationControl.element);
@@ -1153,8 +1320,8 @@ export class AssistantMailView {
         const help = node('aside', '', 'assistant-help'); help.setAttribute('role', 'note'); help.dataset.helpAccount = selectedHelp.accountId;
         help.append(node('strong', `${settings.accounts.find(account => account.id === selectedHelp.accountId)?.label ?? 'Kontot'} behöver hjälp`), node('p', selectedHelp.message));
         const helpActions = node('div', '', 'assistant-actions');
-        helpActions.append(button('Öppna den blockerade fliken', () => void this.act('open', { helpAccountId: selectedHelp.accountId })));
-        if (run.status !== 'running' && run.externalEffect !== 'possible' && !run.question && run.task !== 'send') helpActions.append(button('Kontrollera och fortsätt', () => void this.act('resume', { runId: run.id, helpAccountId: selectedHelp.accountId }), 'primary'));
+        helpActions.append(progressButton(`open-${selectedHelp.accountId}`, 'Öppna den blockerade fliken', () => void this.act('open', { helpAccountId: selectedHelp.accountId })));
+        if (run.status !== 'running' && run.externalEffect !== 'possible' && !run.question && run.task !== 'send') helpActions.append(progressButton(`resume-${selectedHelp.accountId}`, 'Kontrollera och fortsätt', () => void this.act('resume', { runId: run.id, helpAccountId: selectedHelp.accountId }), 'primary'));
         help.append(helpActions); block.append(help);
       }
       if (run.status === 'failed') block.append(node('p', 'Uppdraget kunde inte slutföras. Kontrollera kontona innan du startar ett nytt uppdrag.', 'muted'));
@@ -1224,4 +1391,13 @@ export class AssistantMailView {
     if (this.page === 'item' && this.confirmSend) { event.preventDefault(); if (!this.sending.has(this.confirmSend.id)) this.cancelSend(); return; }
     if (this.page !== 'inbox') { event.preventDefault(); void this.back(); }
   }
+}
+
+/** Linear common prefix and suffix, including long quotations. Text always stays in text nodes. */
+function showDraftDiff(target:HTMLElement,before:string,after:string) {
+  const a=before.split(/(\s+)/), b=after.split(/(\s+)/);
+  let start=0,end=0;
+  while (start<a.length && a[start]===b[start]) start++;
+  while (end<Math.min(a.length,b.length)-start && a[a.length-end-1]===b[b.length-end-1]) end++;
+  target.replaceChildren(a.slice(0,start).join(''),node('del',a.slice(start,a.length-end).join('')),node('ins',b.slice(start,b.length-end).join('')),a.slice(a.length-end).join(''));
 }

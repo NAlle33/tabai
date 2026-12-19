@@ -316,6 +316,19 @@ try {
     assert.equal(sendStarts(identified), 1, 'the same card with its identity is still eligible');
   });
 
+  await section('another question in the same thread needs its own answer', async () => {
+    const app = create(); await configure(app);
+    const first = finding({ messageId: 'gmail:message:first', question: 'Vilken dag passar?' });
+    let item = (await scan(app, [first])).items[0];
+    for (const next of [{ ...first, question: 'Vilken tid passar?' }, { ...first, messageId: 'gmail:message:second', question: 'Vilken tid passar?' }]) {
+      await app.request('reply', { itemId: item.id, revision: String(item.revision), answer: 'Torsdag kl. 14.' });
+      assert.equal((await app.request('status')).assistant.items[0].answer, 'Torsdag kl. 14.');
+      await app.executor.callbacks.finish({ summary: 'Mer information behövs.', findings: [next], coverage: coverage() });
+      item = (await app.request('status')).assistant.items[0];
+      assert.deepEqual([item.question, item.answer], [next.question, undefined]);
+    }
+  });
+
   await section('an answer is kept only together with its follow-up run', async () => {
     const app = create(); await configure(app, [gmail, outlook]);
     const item = (await scan(app, [finding({ question: 'Vilken tid passar dig?' })])).items[0];

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants, closeSync, fstatSync, ftruncateSync, fsyncSync, openSync, unlinkSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import * as z from 'zod';
@@ -9,13 +9,23 @@ import { RecipeStore } from './recipe-store';
 import { readAssistantFile } from './assistant-file-reader';
 import { assistantPageAddress, assistantPageAddressForModel, assistantPageIsMail } from '../shared/assistant-page';
 import type { AssistantSearchDocument } from './assistant-search';
+import { ASSISTANT_DOCUMENT_CHARS, ASSISTANT_LIBRARY_SIZE, type AssistantDocument } from '../shared/assistant-files';
 
 /** `host` marks a file Tabai itself added to a message (a receipt): never a draft the user can attach. */
-const storedFileSchema = assistantFileSchema.extend({ conversationId: uuidSchema, createdAt: dateTimeSchema, host: z.literal(true).optional() }).strict();
+// The library is not a conversation. No conversation UUID or chat_files request can name its scope.
+const storedFileSchema = assistantFileSchema.extend({
+  conversationId: z.union([uuidSchema, z.literal('library')]), createdAt: dateTimeSchema, host: z.literal(true).optional(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+}).strict();
 type StoredFile = z.infer<typeof storedFileSchema>;
+const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 const schema = z.object({
   version: z.literal(1),
-  files: z.array(storedFileSchema).max(1000).refine(files => new Set(files.map(file => file.id)).size === files.length),
+  files: z.array(storedFileSchema).max(1000).refine(files => new Set(files.map(file => file.id)).size === files.length)
+    .refine(files => {
+      const documents = files.filter(file => file.conversationId === 'library');
+      return documents.length <= ASSISTANT_LIBRARY_SIZE && documents.every(file => !file.source && !file.host);
+    }),
 }).strict();
 const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 const MAX_CONTEXT_CHARS = 6_000;
@@ -89,15 +99,75 @@ export class AssistantFiles {
     const file = files.find(file => file.id === id && file.conversationId === conversationId);
     if (!file) throw new Error('Bilagan hör inte till det här samtalet eller finns inte längre.'); return file;
   }
-  private project(file: StoredFile): AssistantFile { const { conversationId: _conversation, createdAt: _created, host: _host, ...view } = file; return structuredClone(view); }
+  private project(file: StoredFile): AssistantFile { const { conversationId: _conversation, createdAt: _created, host: _host, digest: _digest, ...view } = file; return structuredClone(view); }
+  library(): AssistantFile[] {
+    return this.files.filter(file => file.conversationId === 'library').reverse().map(file => {
+      const { preview: _preview, ...entry } = this.project(file);
+      return entry;
+    });
+  }
+  private readyText(file: StoredFile): string {
+    const text = readPrivateFile(this.path(file.id, 'text'), ASSISTANT_FILE_TEXT * 4).toString('utf8');
+    this.validateText(text);
+    if (text.length !== file.textChars || file.digest && file.digest !== digest(text)) throw new Error('Filens text har ändrats. Välj originalfilen igen.');
+    return text;
+  }
+  async inspectDocument(id: string, offset: number): Promise<AssistantDocument> {
+    await this.ready();
+    if (this.unavailable) throw new Error(this.unavailable);
+    const file = this.owned('library', uuidSchema.parse(id));
+    if (file.status !== 'ready' || file.host || file.source) throw new Error('Dokumentet kan inte öppnas.');
+    const text = this.readyText(file);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length) throw new Error('Ogiltig position i dokumentet.');
+    return { id, offset, total: text.length, text: text.slice(offset, offset + ASSISTANT_DOCUMENT_CHARS) };
+  }
+  private checkCapacity(files: StoredFile[], file: StoredFile, attached: Set<string>) {
+    if (files.reduce((sum, entry) => sum + entry.size, 0) + file.size > MAX_TOTAL_BYTES || files.length >= 1000)
+      throw new Error('Det privata bilageutrymmet är fullt. Radera äldre samtal, bilagor eller dokument för att fortsätta.');
+    if (file.conversationId === 'library') {
+      if (files.filter(entry => entry.conversationId === 'library').length >= ASSISTANT_LIBRARY_SIZE) throw new Error('Dokumentbiblioteket är fullt. Ta bort ett dokument först.');
+    } else if (!file.host && files.filter(entry => entry.conversationId === file.conversationId && !attached.has(entry.id) && !entry.host).length >= ASSISTANT_FILES_PER_MESSAGE) {
+      throw new Error('Bifoga högst fem filer åt gången.');
+    }
+  }
+  /** A private copy has a new id and deletion lifetime. No other conversation gets a reference. */
+  async copyDocument(id: string, conversationId: string, direction: 'save' | 'attach', attached: Set<string>): Promise<void> {
+    uuidSchema.parse(id); uuidSchema.parse(conversationId);
+    const nextId = randomUUID();
+    let writing = false;
+    try {
+      await this.change(files => {
+        const source = this.owned(direction === 'save' ? conversationId : 'library', id, files);
+        if (source.host || source.source || source.status !== 'ready') throw new Error('Välj en färdig, egen bilaga. Delade sidor, bilder för godkännande och kvitton ingår inte.');
+        this.validateText(source.name);
+        const text = this.readyText(source);
+        const copy: StoredFile = { ...source, id: nextId, createdAt: new Date().toISOString(), digest: digest(text), preview: text.slice(0, 600),
+          conversationId: direction === 'save' ? 'library' : conversationId };
+        this.checkCapacity(files, copy, attached);
+        const bytes = readPrivateFile(this.path(id, 'source'), ASSISTANT_FILE_BYTES);
+        if (bytes.length !== source.size) throw new Error('Originalfilen har ändrats. Välj filen igen.');
+        writing = true;
+        atomicPrivateFile(this.path(nextId, 'source'), bytes);
+        atomicPrivateFile(this.path(nextId, 'text'), text);
+        files.push(copy);
+      });
+    } catch (error) {
+      if (writing && this.files.some(file => file.id === nextId)) return;
+      if (writing) this.deleteBytes(nextId);
+      throw error;
+    }
+  }
   drafts(conversationId: string, attached: Set<string>): AssistantFile[] { return this.files.filter(file => file.conversationId === conversationId && !attached.has(file.id) && !file.host).map(file => this.project(file)); }
   resolve(conversationId: string, ids: string[]): AssistantFile[] {
+    uuidSchema.parse(conversationId);
     if (this.unavailable) throw new Error(this.unavailable);
     z.array(uuidSchema).max(ASSISTANT_FILES_PER_MESSAGE).refine(value => new Set(value).size === value.length).parse(ids);
     return ids.map(id => { const file = this.owned(conversationId, id); if (file.host) throw new Error('Bilagan hör inte till det här samtalet eller finns inte längre.'); if (file.status !== 'ready') throw new Error('Vänta tills alla bilagor är lästa, eller ta bort dem som inte kunde läsas.'); return this.project(file); });
   }
   async start(conversationId: string, input: { id: string; name: string; size: number; page?: { url: string; truncated?: boolean; selection?: boolean } }, attached: Set<string>): Promise<void> {
-    uuidSchema.parse(conversationId); this.validateText(input.name);
+    if (conversationId !== 'library') uuidSchema.parse(conversationId);
+    else if (input.page) throw new Error('En delad sida kan bara bifogas i ett samtal.');
+    this.validateText(input.name);
     const kind = assistantFileKind(input.name);
     if (!kind) throw new Error('Välj PDF, Word (.docx), text/CSV/JSON eller en PNG-, JPG- eller WebP-bild.');
     const { page, ...fields } = input;
@@ -106,9 +176,7 @@ export class AssistantFiles {
     try {
       await this.change(files => {
         if (files.some(entry => entry.id === file.id)) throw new Error('Den uppladdningen har redan startat. Kontrollera status innan du fortsätter.');
-        // Host files (receipts, approval images) are never the user's drafts and never count against them.
-        if (files.filter(entry => entry.conversationId === conversationId && !attached.has(entry.id) && !entry.host).length >= ASSISTANT_FILES_PER_MESSAGE) throw new Error('Bifoga högst fem filer åt gången.');
-        if (files.reduce((sum, entry) => sum + entry.size, 0) + file.size > MAX_TOTAL_BYTES || files.length >= 1000) throw new Error('Det privata bilageutrymmet är fullt. Radera äldre samtal eller bilagor för att fortsätta.');
+        this.checkCapacity(files, file, attached);
         privateDirectory(this.directory);
         atomicPrivateFile(this.path(file.id, 'source'), Buffer.alloc(0));
         sourceCreated = true;
@@ -147,7 +215,7 @@ export class AssistantFiles {
     let sourceCreated = false;
     try {
       await this.change(files => {
-        if (files.reduce((sum, entry) => sum + entry.size, 0) + file.size > MAX_TOTAL_BYTES || files.length >= 1000) throw new Error('Det privata bilageutrymmet är fullt. Radera äldre samtal eller bilagor för att fortsätta.');
+        this.checkCapacity(files, file, new Set());
         privateDirectory(this.directory);
         atomicPrivateFile(this.path(file.id, 'source'), input.bytes);
         sourceCreated = true;
@@ -248,7 +316,7 @@ export class AssistantFiles {
             if (!current || abort.signal.aborted) return;
             atomicPrivateFile(this.path(file.id, 'text'), result.text);
             textCreated = true;
-            Object.assign(current, { status: 'ready', textChars: result.text.length, pages: result.pages, ocr: result.ocr, preview: result.text.slice(0, 600) });
+            Object.assign(current, { status: 'ready', textChars: result.text.length, pages: result.pages, ocr: result.ocr, preview: result.text.slice(0, 600), digest: digest(result.text) });
           });
         } catch (error) {
           if (textCreated && this.files.find(entry => entry.id === file.id)?.status === 'ready') return;
@@ -289,6 +357,7 @@ export class AssistantFiles {
     return sources;
   }
   async request(conversationId: string, attached: Set<string>, input: AssistantFileRequest): Promise<unknown> {
+    uuidSchema.parse(conversationId);
     await this.ready();
     if (this.unavailable) throw new Error(this.unavailable);
     if (input.action === 'list') {
@@ -301,8 +370,7 @@ export class AssistantFiles {
     const file = this.owned(conversationId, input.fileId);
     // An approval card's image is for the user's eyes; the model never reads it.
     if (file.status !== 'ready' || file.source === 'approval') throw new Error('Filen är inte tillgänglig för läsning.');
-    const text = readPrivateFile(this.path(file.id, 'text'), ASSISTANT_FILE_TEXT * 4).toString('utf8'); this.validateText(text);
-    if (text.length !== file.textChars) throw new Error('Filens text har ändrats. Välj originalfilen igen.');
+    const text = this.readyText(file);
     const end = Math.min(text.length, input.offset + input.limit);
     if (file.source === 'page' && file.pageUrl) return { fileId: file.id, name: file.name, source: 'page', offset: input.offset, totalChars: text.length, text: text.slice(input.offset, end), ...(end < text.length ? { nextOffset: end } : {}),
       sharedPageOrigins: [new URL(file.pageUrl).origin], note: SHARED_PAGE_NOTE };
@@ -368,6 +436,11 @@ export class AssistantFiles {
       throw error;
     }
   }
-  async removeConversation(conversationId: string) { for (const file of [...this.files].filter(file => file.conversationId === conversationId)) await this.remove(conversationId, file.id); }
+  async removeConversation(conversationId: string) {
+    uuidSchema.parse(conversationId);
+    for (const file of [...this.files].filter(file => file.conversationId === conversationId)) await this.remove(conversationId, file.id);
+  }
   async close() { this.closed = true; this.reader?.abort.abort(); await this.reader?.promise; await this.queue; }
 }
+
+export { schema as fileStateSchema };

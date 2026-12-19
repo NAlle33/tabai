@@ -4,7 +4,7 @@ import { assistantPageAddressForModel, assistantPagePrivacy, assistantSelectionL
 import { ASSISTANT_FILE_BYTES, ASSISTANT_FILE_CHUNK, ASSISTANT_FILES_PER_MESSAGE, assistantFileKind, type AssistantFile } from '../../shared/assistant-files';
 import type { AssistantChatView } from '../../shared/assistant-chat';
 
-const accept = '.pdf,.docx,.txt,.md,.csv,.tsv,.json,.xml,.html,.htm,.log,.yaml,.yml,.png,.jpg,.jpeg,.webp';
+export const chatFileTypes = '.pdf,.docx,.txt,.md,.csv,.tsv,.json,.xml,.html,.htm,.log,.yaml,.yml,.png,.jpg,.jpeg,.webp';
 const labels = { uploading: 'Laddar upp', queued: 'Väntar på läsning', reading: 'Läser filen', ready: 'Klar', failed: 'Kunde inte läsa filen' };
 const notRemoved = 'Bilagan kunde inte tas bort. Kontrollera status innan du försöker igen.';
 const size = (bytes: number) => bytes < 1024 * 1024 ? `${Math.ceil(bytes / 1024)} kB` : `${(bytes / 1024 / 1024).toLocaleString('sv-SE', { maximumFractionDigits: 1 })} MB`;
@@ -35,7 +35,7 @@ export class AssistantChatFiles {
   private preventNavigation = (event: DragEvent) => { if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) event.preventDefault(); };
   /** `quiet` carries the chunks of an upload: no busy card, redraw or poll per chunk. Start, finish and remove use `act` once the card is free. */
   constructor(private composer: HTMLElement, private act: AssistantAction, private changed: () => void, private quiet: AssistantAction = act) {
-    this.picker.type = 'file'; this.picker.multiple = true; this.picker.accept = accept; this.picker.hidden = true;
+    this.picker.type = 'file'; this.picker.multiple = true; this.picker.accept = chatFileTypes; this.picker.hidden = true;
     this.picker.setAttribute('aria-label', 'Välj filer att bifoga'); this.error.setAttribute('role', 'alert');
     this.picker.onchange = () => { const files = Array.from(this.picker.files ?? []); this.picker.value = ''; void this.add(files); };
     this.element.append(this.picker, this.list, this.error);
@@ -132,6 +132,23 @@ export class AssistantChatFiles {
     if (ok) this.local.delete(id); else this.error.textContent = notRemoved;
     this.cancelled.delete(id); this.render(); this.changed();
   }
+  /** One chunk at a time for both chat drafts and private library imports. */
+  private async chunks(source: File, target: Record<string, string>, advance: (received: number) => void, cancelled = () => false) {
+    for (let offset = 0; offset < source.size && !cancelled(); offset += ASSISTANT_FILE_CHUNK) {
+      const bytes = new Uint8Array(await source.slice(offset, offset + ASSISTANT_FILE_CHUNK).arrayBuffer());
+      let binary = ''; for (let part = 0; part < bytes.length; part += 4096) binary += String.fromCharCode(...bytes.subarray(part, part + 4096));
+      if (cancelled()) break;
+      if (!await this.quiet('correct', { action: 'chat-file-chunk', ...target, offset: String(offset), fileChunk: btoa(binary) })) throw new Error('Uppladdningen kunde inte bekräftas. Ta bort filen och välj den igen.');
+      advance(offset + bytes.length);
+    }
+  }
+  async importDocument(source: File, advance: (received: number) => void) {
+    if (!assistantFileKind(source.name) || !source.size || source.size > ASSISTANT_FILE_BYTES) throw new Error('Välj en fil av angiven typ, högst 10 MB, med innehåll.');
+    const fileId = crypto.randomUUID();
+    if (!await this.whenFree({ action: 'chat-library-start', fileId, name: source.name, size: String(source.size) })) throw new Error('Kontrollera bibliotekets utrymme och filens format.');
+    await this.chunks(source, { fileId, library: 'true' }, advance);
+    if (!await this.whenFree({ action: 'chat-library-finish', fileId })) throw new Error('Filläsningen kunde inte bekräftas. Kontrollera dokumentet i listan.');
+  }
   private async add(files: File[], page?: { url: string; truncated: boolean; selection?: boolean }) {
     const conversationId = this.view?.id;
     if (!files.length) return;
@@ -151,14 +168,7 @@ export class AssistantChatFiles {
         const opened = await this.whenFree({ action: 'chat-file-start', conversationId, fileId: id, name: source.name, size: String(source.size), ...marked }, isCancelled);
         started = opened !== undefined;
         if (opened === false) throw new Error('Uppladdningen kunde inte startas.');
-        for (let offset = 0; started && offset < source.size && !isCancelled(); offset += ASSISTANT_FILE_CHUNK) {
-          const bytes = new Uint8Array(await source.slice(offset, offset + ASSISTANT_FILE_CHUNK).arrayBuffer());
-          let binary = ''; for (let part = 0; part < bytes.length; part += 4096) binary += String.fromCharCode(...bytes.subarray(part, part + 4096));
-          if (isCancelled()) break;
-          // Each chunk still waits for the host's acknowledgement before the next one is read.
-          if (!await this.quiet('correct', { action: 'chat-file-chunk', conversationId, fileId: id, offset: String(offset), fileChunk: btoa(binary) })) throw new Error('Uppladdningen kunde inte bekräftas. Ta bort filen och välj den igen.');
-          file.received = offset + bytes.length; this.render();
-        }
+        if (started) await this.chunks(source, { conversationId, fileId: id }, received => { file.received = received; this.render(); }, isCancelled);
         if (started && !isCancelled()) {
           // The host holds every byte; the finish waits for a free card rather than failing the file.
           const finished = await this.whenFree({ action: 'chat-file-finish', conversationId, fileId: id }, isCancelled);

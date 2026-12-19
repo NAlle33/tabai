@@ -251,7 +251,7 @@ export class AssistantSettingsForm {
     const fullLabel = node('label', '', 'checkpoint-option'), fullAccess = node('input');
     fullAccess.type = 'checkbox'; fullAccess.name = 'webFullAccess'; fullAccess.checked = webAccess.fullAccess === true;
     fullLabel.append(fullAccess, document.createTextNode('Full Tabai-åtkomst för agenter'));
-    const fullDescription = node('p', 'Ger alla modeller hela Tabais webbläsarverktyg i egna arbetsflikar: JavaScript, cookies, lagring, filer, nedladdningar, skärmbilder och recept. Gäller även uppdrag, bevakningar och rutiner. Agenten kan använda dina inloggningar och utföra beställda köp, utskick och raderingar utan panelens extra godkännandekort. Ger ingen terminal eller fri filåtkomst. Bildtolkning beror på modellanslutningen.', 'module-error');
+    const fullDescription = node('p', 'Ger alla modeller hela Tabais webbläsarverktyg i egna arbetsflikar: JavaScript, cookies, lagring, filer, nedladdningar, skärmbilder och recept. Gäller även uppdrag, bevakningar och rutiner. Kolla mina mejl använder alltid sina kontobundna läsverktyg. Med fullåtkomst kan agenten använda dina inloggningar och utföra beställda köp, utskick och raderingar utan panelens extra godkännandekort. Ger ingen terminal eller fri filåtkomst. Bildtolkning beror på modellanslutningen.', 'module-error');
     const web = section('Guidad webbåtkomst i chatten', 'web-chat', 'Gäller alla modellval: Codex, Claude, Berget och lokal. Alla får samma webbverktyg genom Tabai, och ingen modell använder egna webbverktyg.');
     web.classList.add('assistant-web-access');
     const webLevelLabel = node('label', '', 'field'), webLevel = node('select'); webLevel.name = 'webLevel';
@@ -265,7 +265,7 @@ export class AssistantSettingsForm {
       webLevel.disabled = fullAccess.checked; webLogin.disabled = fullAccess.checked || webLevel.value === 'off';
       webTasks.disabled = fullAccess.checked;
       fullDescription.hidden = !fullAccess.checked;
-      if (fullAccess.checked) { incognito.textContent = 'Fullåtkomsten använder egna flikar i din vanliga Chrome-profil. De guidade inställningarna sparas till när du stänger av fullåtkomsten.'; return; }
+      if (fullAccess.checked) { incognito.textContent = 'Fullåtkomsten använder egna flikar i din vanliga Chrome-profil. Kolla mina mejl följer de sparade läsinställningarna.'; return; }
       if (webLogin.checked) { incognito.textContent = 'Agenten kan använda dina inloggningar i Chrome. Lösenordet fyller du alltid i själv när agenten ber om det.'; return; }
       let allowed = false;
       try { allowed = typeof chrome !== 'undefined' && !!chrome.extension?.isAllowedIncognitoAccess && await chrome.extension.isAllowedIncognitoAccess(); } catch { allowed = false; }

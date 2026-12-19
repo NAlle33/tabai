@@ -11,13 +11,14 @@ import { AssistantChatPanel } from './assistant-chat-panel';
 import type { AssistantPreviewFetch } from './assistant-approval-preview';
 import { assistantContextMenuSetting } from './assistant-context-menu';
 import type { AssistantChatView } from '../../shared/assistant-chat';
-import { AssistantMailView, type AssistantPendingModule } from './assistant-mail-view';
+import { AssistantMailView, type AssistantMailHooks, type AssistantPendingModule } from './assistant-mail-view';
 import type { PersonalModule } from '../../shared/personal-modules';
 import type { AssistantLocalRuntime } from '../../shared/assistant-diagnostics';
 import { applyAppearance, readAppearance, saveAppearance, panelTextSize, type PanelAppearance } from './panel-appearance';
 
 export type { AssistantPendingModule } from './assistant-mail-view';
-type AssistantView = 'chat' | 'mail' | 'tools' | 'settings' | 'watches';
+import { DailyPanel } from './assistant-daily';
+type AssistantView = 'daily' | 'chat' | 'mail' | 'tools' | 'settings' | 'watches';
 type SettingsPage = 'general' | 'models' | 'accounts' | 'web' | 'watches' | 'routines' | 'memory' | 'cost' | 'advanced';
 const settingsPages: [SettingsPage, string, string][] = [
   ['general', 'Allmänt', 'Utseende, textstorlek och tidszon'],
@@ -31,7 +32,7 @@ const settingsPages: [SettingsPage, string, string][] = [
   ['advanced', 'Avancerat', 'Sessioner, Pågår, Recept, Historik och diagnostik'],
 ];
 const settingsParts: Partial<Record<SettingsPage, AssistantSettingsPart>> = { general: 'general', models: 'agent', accounts: 'accounts', web: 'web' };
-const viewTitles = { mail: 'Mejl', tools: 'Lokala verktyg', settings: 'Inställningar', watches: 'Bevakningar' };
+const viewTitles = { daily: 'Sedan sist', mail: 'Mejl', tools: 'Lokala verktyg', settings: 'Inställningar', watches: 'Bevakningar' };
 let panelSequence = 0;
 
 export class AssistantPanel {
@@ -51,6 +52,8 @@ export class AssistantPanel {
   private moduleHost = node('div', '', 'assistant-inline-module');
   private moduleElements = new Map<string, HTMLElement>();
   private mail: AssistantMailView;
+  private daily: DailyPanel;
+  private dailyButton = button('Idag', () => this.setView(this.activeView === 'daily' ? 'chat' : 'daily'), 'assistant-mode assistant-daily-button');
   private toolsRoot = node('section', '', 'assistant-view assistant-view-tools');
   private settingsRoot = node('section', '', 'assistant-view assistant-view-settings');
   private settingsList = node('nav', '', 'assistant-settings-list');
@@ -84,8 +87,27 @@ export class AssistantPanel {
   /** Removes the permission listeners of the switch on Allmänt when the panel goes. */
   private stopContextMenu: () => void = () => {};
   /** `quiet` sends one step of an action already shown, such as an upload chunk; see AssistantChatHooks. */
-  constructor(container: HTMLElement, private act: AssistantAction, private openModule: (id: string, runId?: string, start?: Record<string, string>) => void | string | Promise<void | string> = () => {}, _storageNamespace = 'default', private activateModuleHost: () => void = () => {}, preview?: AssistantPreviewFetch, quiet?: AssistantAction) {
+  constructor(container: HTMLElement, private act: AssistantAction, private openModule: (id: string, runId?: string, start?: Record<string, string>) => void | string | Promise<void | string> = () => {}, _storageNamespace = 'default', private activateModuleHost: () => void = () => {}, preview?: AssistantPreviewFetch, quiet?: AssistantAction, mailItem?: AssistantMailHooks['fetchItem']) {
+    this.daily = new DailyPanel(this.act, _storageNamespace, async (kind,id) => {
+      if (kind==='watch') { this.openWatches('chat'); this.watchList.history(id); }
+      else if (kind==='failed') {
+        if (await this.changeView('settings','advanced')) document.dispatchEvent(new CustomEvent('tabai-show-run',{detail:{runId:id}}));
+      } else if (kind==='run') await this.showMail('run');
+      else if (kind==='case') {
+        if (!this.workspace.cases?.some(c=>c.id===id)) {
+          for (let offset=0;offset<(this.workspace.casePage?.total ?? 0);) {
+            if (!await this.act('history',{caseOffset:String(offset)})) return;
+            if (this.workspace.cases?.some(c=>c.id===id)) break;
+            const next=this.workspace.casePage?.nextOffset;
+            if (next===undefined || next<=offset) break;
+            offset=next;
+          }
+        }
+        if (await this.changeView('mail')) this.mail.openCase(id);
+      } else if (await this.changeView('mail')) { this.mail.show('inbox'); await this.mail.openItem(id); }
+    });
     this.chat = new AssistantChatPanel(this.act, {
+      watchSelection: page => { this.openWatches('chat'); void this.watchList.draft(page); },
       showMail: target => void this.showMail(target), showChat: () => this.changeView('chat'), showTools: () => this.setView('tools'),
       openModule: (id, runId) => { void this.openModule(id, runId); }, beforeNavigate: () => this.flushDrafts(), openSettings: page => this.setView('settings', page),
       showWatches: () => this.openWatches('chat'), showRoutines: () => this.setView('settings', 'routines'), showCase: id => { void this.changeView('mail').then(changed => { if (changed) this.mail.openCase(id); }); }, preview, quiet,
@@ -96,7 +118,7 @@ export class AssistantPanel {
     this.settings.sections.accounts.append(this.mailMethods.element);
     this.mail = new AssistantMailView(this.act, {
       openModule: this.openModule, chatContext: (kind, id, revision) => void this.chatContext(kind, id, revision),
-      lookupSender: (itemId, revision) => void this.lookupSender(itemId, revision), openAccounts: () => this.setView('settings', 'accounts'), pageChanged: () => this.applyView(),
+      lookupSender: (itemId, revision) => void this.lookupSender(itemId, revision), openAccounts: () => this.setView('settings', 'accounts'), pageChanged: () => this.applyView(), fetchItem: mailItem,
     });
     this.watchList = new AssistantWatchList(this.act, () => this.setView('settings', 'web'), () => this.changeView('chat'));
     this.watchSettings = new AssistantWatchSettings(this.act, () => this.openWatches('settings'));
@@ -112,7 +134,7 @@ export class AssistantPanel {
     const feedback = container.parentElement?.querySelector<HTMLElement>(':scope > .module-error[role="alert"]');
     if (feedback) this.alerts.append(feedback);
     this.adoptTechnical(false);
-    this.root.append(this.header, this.alerts, this.chatRoot, this.mail.element, this.toolsRoot, this.settingsRoot, this.watchesRoot); container.replaceChildren(this.root);
+    this.root.append(this.header, this.alerts, this.daily.element, this.chatRoot, this.mail.element, this.toolsRoot, this.settingsRoot, this.watchesRoot); container.replaceChildren(this.root);
     this.applyView();
   }
   private buildHeader() {
@@ -121,7 +143,9 @@ export class AssistantPanel {
     const brand = node('img', '', 'assistant-topbar-mark'); brand.src = 'assets/tabai-mandala.png'; brand.alt = ''; brand.width = 128; brand.height = 128;
     this.mailButton.dataset.view = 'mail'; this.mailButton.append(icon('mail'), node('span', 'Mejl', 'assistant-mode-label'), this.mailBadge);
     this.settingsButton.dataset.view = 'settings';
-    const modes = node('nav', '', 'assistant-modes'); modes.setAttribute('aria-label', 'Lägen'); modes.append(this.mailButton, this.settingsButton);
+    this.dailyButton.dataset.view = 'daily';
+    this.dailyButton.title = 'Sedan sist'; this.dailyButton.setAttribute('aria-label','Sedan sist'); this.dailyButton.hidden=true;
+    const modes = node('nav', '', 'assistant-modes'); modes.setAttribute('aria-label', 'Lägen'); modes.append(this.dailyButton, this.mailButton, this.settingsButton);
     this.menuToggle.setAttribute('aria-haspopup', 'dialog');
     this.header.append(this.menuToggle, this.backButton, brand, this.title, modes);
   }
@@ -203,6 +227,10 @@ export class AssistantPanel {
   private applyView() {
     const view = this.activeView;
     this.root.dataset.surface = view;
+    this.daily.element.hidden = view !== 'daily';
+    this.dailyButton.textContent = view === 'daily' ? 'Chatt' : this.workspace?.daily?.proposal ? 'Idag •' : 'Idag';
+    this.dailyButton.title = view === 'daily' ? 'Till chatten' : 'Sedan sist';
+    this.dailyButton.setAttribute('aria-label', this.dailyButton.title);
     this.chatRoot.hidden = view !== 'chat'; this.mail.element.hidden = view !== 'mail'; this.toolsRoot.hidden = view !== 'tools'; this.settingsRoot.hidden = view !== 'settings'; this.watchesRoot.hidden = view !== 'watches';
     // An open list has shown every hit so far; the marker in the conversation list goes away.
     if (view === 'watches') this.chat.watchesSeen();
@@ -212,7 +240,7 @@ export class AssistantPanel {
     const back = (view === 'settings' && this.settingsPage !== 'list') || (view === 'watches' && this.watchesFrom === 'settings') ? 'Tillbaka till Inställningar' : view === 'mail' && this.mail.page !== 'inbox' ? 'Tillbaka till Mejl' : 'Tillbaka till chatten';
     this.backButton.setAttribute('aria-label', back); this.backButton.title = back;
     this.title.textContent = view === 'chat' ? this.chat.title : view === 'settings' && this.settingsPage !== 'list' ? settingsPages.find(([page]) => page === this.settingsPage)![1] : view === 'mail' ? this.mail.heading : viewTitles[view];
-    for (const [control, mode] of [[this.mailButton, 'mail'], [this.settingsButton, 'settings']] as const) {
+    for (const [control, mode] of [[this.dailyButton, 'daily'], [this.mailButton, 'mail'], [this.settingsButton, 'settings']] as const) {
       if (view === mode) control.setAttribute('aria-current', 'page'); else control.removeAttribute('aria-current');
     }
     this.renderSettingsMarkers();
@@ -310,6 +338,8 @@ export class AssistantPanel {
     this.workspace = workspace;
     if (localRuntime !== undefined || arguments.length > 1) this.localRuntime = localRuntime;
     if (chat !== undefined || arguments.length > 2) this.chatView = chat;
+    this.dailyButton.hidden = !workspace.daily;
+    if (this.daily.update(workspace,this.chatView) && this.activeView==='chat' && !this.chatView?.focusMessageId) this.activeView='daily';
     this.chat.setTimezone(workspace.settings.timezone);
     this.chat.update(this.chatView);
     const webOff = !assistantWebEnabled(workspace.settings.web);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -28,6 +28,36 @@ const fixture = () => {
   return { chat, executor, bridge, tasks, dir, select: value => { agent = value; } };
 };
 try {
+  {
+    const { chat, bridge, executor } = fixture();
+    const requests = [];
+    bridge.dailyCommand = async text => { requests.push(text); return text === 'Visa dagens plan' ? 'Granska planen innan du aktiverar den.' : undefined; };
+    const first = { id: randomUUID(), text: 'Visa dagens plan' };
+    await chat.send(first); await chat.send(first);
+    assert.deepEqual(requests, [first.text]);
+    assert.equal(executor.starts.length, 0, 'a saved host proposal bypasses inference and repeated user IDs');
+    assert.deepEqual(chat.view().messages.map(entry => entry.role), ['user', 'system']);
+    assert.ok(!chat.view().messages.at(-1).continuation && !chat.view().messages.at(-1).model);
+    await chat.send({ id: randomUUID(), text: 'Vanlig fråga' });
+    await executor.starts[0].callbacks.chatReply('Svar');
+    await chat.continue({ id: randomUUID(), conversationId: chat.view().id, messageId: chat.view().messages.at(-1).id, model: 'codex:gpt-6.1-sol' });
+    assert.deepEqual(requests, [first.text, 'Vanlig fråga'], 'a continuation is never a new command');
+    await executor.starts[1].callbacks.chatReply('Fortsättning');
+  }
+  for (const reason of ['write-error', 'cleared', 'removed']) {
+    const { chat, executor, dir } = fixture(), outcomes = [];
+    await chat.runRoutine({ title: 'Frågan', prompt: 'Sammanfatta.', web: { level: 'off', login: false }, executor, done: async result => { outcomes.push(result); } });
+    const id = chat.conversations.routineConversationId, original = readFileSync(join(dir, 'chat.json'), 'utf8');
+    if (reason === 'write-error') mkdirSync(join(dir, 'chat.json.bak'));
+    else if (reason === 'cleared') await chat.clear(id);
+    else await chat.remove(id);
+    const { callbacks } = executor.starts[0];
+    await Promise.all([callbacks.chatReply('Svaret'), callbacks.chatReply('För sent')]);
+    assert.deepEqual(outcomes.map(outcome => [outcome.status, outcome.failure]), [['failed', 'unavailable']], `${reason}: only a durable reply can signal completion`);
+    assert.match(outcomes[0].text, /kunde inte sparas/);
+    assert.equal(chat.routineBusy, false);
+    if (reason === 'write-error') assert.equal(readFileSync(join(dir, 'chat.json'), 'utf8'), original, 'the failed backup write leaves the original intact');
+  }
   const listed = fixture(), watchIds = [randomUUID(), randomUUID(), randomUUID()];
   listed.bridge.watches = () => watchIds.map((id, index) => ({ id, title: `Bevakning ${index + 1}`, target: { url: 'https://example.test/' }, condition: 'Förändring', cadence: { hours: 12 }, enabled: index !== 1, createdAt: new Date().toISOString() }));
   await listed.chat.send({ id: randomUUID(), text: 'Vilka bevakningar har jag?' });
@@ -314,6 +344,18 @@ try {
     assert.ok(view.chat.messages.some(message => message.text === 'Andra samtalets egna svar.'));
     assert.equal(hosted.executor.starts.length, beforeSearch, 'search never sends text to a provider');
     await request('chat-search', { query: '' });
+    view = await request('assistant-search', { query: 'UNIKT första', scope: 'chat' });
+    assert.equal(view.chat.search.scope, 'chat');
+    assert.deepEqual(view.chat.search.results.map(row => row.conversationId), [firstConversation], 'body search includes an unselected saved conversation');
+    const match = view.chat.search.results[0];
+    view = await request('assistant-search-open', { kind: 'chat', id: match.id, conversationId: match.conversationId });
+    assert.equal(view.chat.id, firstConversation); assert.equal(view.chat.focusMessageId, match.messageId);
+    view = await request('chat-pin', { conversationId: firstConversation, pinned: 'true' });
+    assert.equal(view.chat.conversations[0].id, firstConversation);
+    assert.equal(view.chat.conversations[0].pinned, true);
+    await assert.rejects(request('chat-pin', { conversationId: firstConversation, pinned: 'maybe' }));
+    await request('chat-pin', { conversationId: firstConversation, pinned: 'false' });
+    await request('assistant-search', { query: '' });
     await request('chat-rename', { conversationId: firstConversation, title: 'Mitt namngivna testsamtal' });
     view = await request('chat-select', { conversationId: firstConversation });
     assert.equal(view.chat.title, 'Mitt namngivna testsamtal');
@@ -343,6 +385,21 @@ try {
     const accepted = await proposalTurn.callbacks.chatPropose(memoryIntent);
     assert.notEqual(accepted.cardId, proposed.cardId);
     await proposalTurn.callbacks.chatReply('Förslaget väntar på ditt godkännande.');
+    {
+      const source = (await host.request('status', {})).chat;
+      const cutoff = source.messages.find(message => message.text === 'Förslaget väntar på ditt godkännande.');
+      const executions = hosted.executor.starts.length;
+      const branch = (await request('chat-branch', { conversationId: source.id, messageId: cutoff.id })).chat;
+      assert.notEqual(branch.id, source.id);
+      assert.equal(branch.messages.at(-1).text, cutoff.text);
+      assert.ok(branch.messages.every(entry => !source.messages.some(original => original.id === entry.id)));
+      assert.ok(branch.messages.every(entry => !entry.continuation && !entry.card && !entry.files && !entry.task && !entry.usage));
+      assert.deepEqual(branch.modelTotals, source.modelTotals, 'a transcript does not charge a second invocation');
+      await assert.rejects(request('chat-branch', { conversationId: source.id, messageId: cutoff.id }), /ändrats/);
+      assert.equal(hosted.executor.starts.length, executions, 'creating a branch neither runs the model nor dispatches a proposal');
+      await request('chat-select', { conversationId: source.id });
+      await request('chat-delete', { conversationId: branch.id });
+    }
     await request('chat-confirm', { cardId: accepted.cardId, intent: JSON.stringify({ ...memoryIntent, value: 'Klientändrat värde ska ignoreras' }) });
     view = await host.request('status', {});
     assert.equal(view.chat.memories.length, 1);
@@ -638,6 +695,8 @@ try {
     counted.chat.store.save = save;
     assert(writes <= 2, `twenty usage events and a reply caused ${writes} store writes`);
     assert.deepEqual(counted.chat.view().messages.at(-1).usage, { inputTokens: 200, outputTokens: 40, costEur: 5 });
+    assert.ok(counted.chat.view().messages.at(-1).elapsedMs >= 0);
+    assert.deepEqual(counted.chat.view().modelTotals.map(row => [row.kind, row.timed, row.priced, row.costEur]), [['chat', 1, 1, 5]]);
     assert.deepEqual(JSON.parse(readFileSync(join(counted.dir, 'chat.json'), 'utf8')).chat.conversations[0].messages.at(-1).usage, { inputTokens: 200, outputTokens: 40, costEur: 5 }, 'the usage is saved with the reply');
     await counted.chat.send({ id: randomUUID(), text: 'Igen' });
     await counted.executor.starts[1].callbacks.usage({ inputTokens: 7, outputTokens: 3 });
@@ -652,6 +711,12 @@ try {
     assert(writes <= 2, `twenty usage events and a routine reply caused ${writes} store writes`);
     const routineReply = counted.chat.conversations.find(counted.chat.conversations.routineConversationId).messages.at(-1);
     assert.deepEqual(routineReply.usage, { inputTokens: 100, outputTokens: 20 });
+    assert.ok(routineReply.elapsedMs >= 0);
+    const task = { id: randomUUID(), model: 'berget:zai-org/GLM-5.3-Flash', label: 'Kontroll' };
+    await counted.chat.recordTask(counted.chat.view().id, randomUUID(), task);
+    await counted.chat.observeTask({ ...task, task: 'my-day', status: 'review', summary: 'Klart', startedAt: '2026-10-12T09:00:00Z', updatedAt: '2026-10-12T09:00:05Z', usage: { inputTokens: 20, outputTokens: 4, costEur: 0.002 } });
+    assert.equal(counted.chat.view().messages.at(-1).elapsedMs, 5000);
+    assert.deepEqual(counted.chat.view().modelTotals.map(row => [row.kind, row.timed, row.priced, row.costEur]), [['chat', 3, 1, 5], ['task', 1, 1, 0.002]]);
   }
 
   // Web activity is a typed list; the model still reads it under the old heading, and search finds it.

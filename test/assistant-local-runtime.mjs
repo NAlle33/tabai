@@ -283,6 +283,18 @@ try {
   const statuses = schema => schema.anyOf.flatMap(variant => variant.properties.status.enum);
   const state = new AssistantLocalState();
   {
+    const queue = new AssistantLocalState();
+    queue.record('workflow_context', {}, JSON.stringify({ mailQueue: true, run: { task: 'check-mail' }, settings: { accounts: [{ id: 'bench' }] } }));
+    const first = queue.constrain(catalog);
+    assert.deepEqual(byName(first, 'browser_next_mail').inputSchema.properties.accountId.enum, ['bench']);
+    assert(!byName(first, 'workflow_finish'), 'an unstarted inbox cannot finish before the host returns coverage');
+    queue.record('browser_next_mail', { accountId: 'bench' }, JSON.stringify({ accountId: 'bench', status: 'done', coverage: { accountId: 'bench', status: 'partial' } }));
+    const last = queue.constrain(catalog);
+    assert(!byName(last, 'browser_next_mail'));
+    assert.deepEqual(statuses(finishResult(last).coverage.items), ['partial'], 'a capped inbox can finish only with its actual coverage');
+    assert.match(queue.summary(), /workflow_finish.*bench=partial/);
+  }
+  {
     const attachment = new AssistantLocalState();
     attachment.record('workflow_context', {}, JSON.stringify({ run: { task: 'check-mail' }, settings: { accounts: [{ id: 'bench' }] }, knownItems: [], continuation: { reviewedThreads: [] }, tabs: [] }));
     const value = { tabId: 42, accountId: 'bench', sourceId: 'gmail:attachment', messageId: 'gmail:message:one', observationId: 'attachment-read', url: 'https://mail.google.com/mail/u/0/#inbox/attachment', areas: ['inbox'], view: 'detail', historyComplete: false, attachmentReviewAvailable: true, text: 'Bilagans innehåll är inte läst. Manuell granskning krävs.' };

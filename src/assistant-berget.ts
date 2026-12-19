@@ -77,15 +77,18 @@ export class BergetClient {
   }
 
   /** With `streamed`, the response is the requested event stream and its previews go there. */
-  private async request(path: string, body: unknown, signal: AbortSignal, timeoutMs: number, streamed?: (event: AssistantProviderProgress) => void): Promise<unknown> {
+  private async request(path: string, body: unknown, signal: AbortSignal, timeoutMs: number, streamed?: (event: AssistantProviderProgress) => void, onDispatch?: () => void): Promise<unknown> {
     const timeout = AbortSignal.timeout(timeoutMs);
     const active = AbortSignal.any([signal, timeout]);
     try {
-      const response = await this.fetcher(API + path, {
+      const options: RequestInit = {
         method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal: active,
         headers: { Authorization: `Bearer ${this.key}`, 'Content-Type': 'application/json' },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      });
+      };
+      active.throwIfAborted();
+      onDispatch?.();
+      const response = await this.fetcher(API + path, options);
       if (!response.ok) {
         await response.body?.cancel();
         if (response.status === 401 || response.status === 403) throw new BergetError('auth', 'Berget avvisade nyckeln eller åtkomsten. Kontrollera nyckel och konto.');
@@ -154,7 +157,7 @@ export class BergetClient {
     const metadata = this.catalog!.models.get(model)!;
     if (stream && !metadata.streaming) throw new BergetError('model', 'Den valda modellen saknar verifierat streamingstöd. Inget reservval gjordes.');
     const body = { model, messages, tools, tool_choice: 'auto', stream, max_tokens: 4096 };
-    let reservation: string | undefined, settled = false;
+    let reservation: string | undefined, dispatched = false, settled = false;
     if (this.options) {
       if (!metadata.price) throw new BergetError('model', 'Berget saknar ett verifierat aktuellt EUR-pris för modellen. Inget betalt anrop gjordes.');
       try { reservation = await this.options.budget.reserve(model, this.options.runId, Buffer.byteLength(JSON.stringify(body)), body.max_tokens, metadata.price); }
@@ -163,7 +166,7 @@ export class BergetClient {
     try {
       if (signal.aborted) throw new BergetError('cancelled', 'Berget-anropet stoppades.');
       progress?.({ status: 'Berget behandlar begäran.' });
-      const raw = await this.request('/chat/completions', body, signal, timeoutMs, stream ? progress ?? (() => {}) : undefined);
+      const raw = await this.request('/chat/completions', body, signal, timeoutMs, stream ? progress ?? (() => {}) : undefined, () => { dispatched = true; });
       if (raw && typeof raw === 'object' && 'model' in raw && raw.model !== model) throw new BergetError('protocol', 'Berget svarade med en annan modell än den valda.');
       const parsed = replySchema.safeParse(raw);
       if (!parsed.success) throw new BergetError('protocol', 'Bergets svar följde inte det förväntade formatet.');
@@ -176,7 +179,10 @@ export class BergetClient {
       if (parsed.data.choices[0].finish_reason === 'length') throw new BergetError('context', 'Modellens svar blev avbrutet av en gräns. Ingen ofullständig åtgärd kördes.');
       return { message: parsed.data.choices[0].message, usage, costEur };
     } finally {
-      if (reservation && !settled) await this.options!.budget.settle(reservation);
+      if (reservation && !settled) {
+        if (dispatched) await this.options!.budget.settle(reservation);
+        else await this.options!.budget.releaseUnsent(reservation);
+      }
     }
   }
 }

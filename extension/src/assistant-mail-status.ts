@@ -16,7 +16,8 @@ export const assistantReplyKind = (item: Pick<AssistantItem, 'kind'>) => item.ki
  * A mail loaded in Mejl, or a case's saved reference to one, which keeps only its status and
  * kind. A reference without a priority is not a prioritized sender's.
  */
-type MailFields = Pick<AssistantItem, 'status' | 'kind'> & Partial<Pick<AssistantItem, 'question' | 'answer' | 'draft' | 'priority' | 'feedback' | 'snoozedUntil' | 'pendingFinding'>>;
+type MailFields = Pick<AssistantItem, 'status' | 'kind'> & Partial<Pick<AssistantItem, 'question' | 'answer' | 'draft' | 'priority' | 'feedback' | 'snoozedUntil'>>
+  & { pendingFinding?: AssistantItem['pendingFinding'] | true };
 const inboxStatus = (item: MailFields) => assistantInboxStatus({ ...item, priority: item.priority ?? 3 });
 
 function inZone<T>(timeZone: string, format: (zone?: string) => T): T { try { return format(timeZone); } catch { return format(undefined); } }

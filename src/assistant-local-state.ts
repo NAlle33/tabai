@@ -146,6 +146,8 @@ export class AssistantLocalState {
   private chat = false;
   private watch = false;
   private task?: AssistantTask;
+  private mailQueue = false;
+  private mailSteps = new Map<string, { status: string; coverage?: string; login?: boolean }>();
   private accounts: { id: string; email?: string }[] = [];
   private approved = false;
   private approvalBody?: string;
@@ -208,6 +210,11 @@ export class AssistantLocalState {
     if (name === "chat_propose" && value.pending === true) this.proposed = true;
     if (name === "browser_fill" && this.approvalBody !== undefined && args.value === this.approvalBody) this.filled = true;
     this.inboxStatus(value.inbox);
+    if (name === 'browser_next_mail' && typeof value.accountId === 'string') {
+      const coverage = isRecord(value.coverage) ? str(value.coverage.status, 20) : undefined;
+      this.mailSteps.set(value.accountId, { status: str(value.status, 30) ?? 'continue', coverage,
+        login: value.loginRequired === true || value.browserStatus === 'login' });
+    }
     if (name === "workflow_checkpoint" || name === 'workflow_review_attachment') {
       if (name === 'workflow_review_attachment' && typeof value.observationSeq === 'number') this.advanceObservationSequence(value.observationSeq);
       const checkpoint = name === 'workflow_review_attachment' ? value.checkpoint : args.checkpoint;
@@ -238,7 +245,7 @@ export class AssistantLocalState {
       else if (name === "web_click" || name === "web_open" || name === "web_read" || name === "web_search") this.webRefs = [];
       return;
     }
-    if (name === "browser_open" && tabId !== undefined) this.tabs.add(tabId);
+    if ((name === "browser_open" || name === 'browser_next_mail') && tabId !== undefined) this.tabs.add(tabId);
     // A session read never navigates its tab, so that tab's references stay current.
     if (typeof value.observationId === "string") this.read(name === 'browser_read_thread' ? undefined : tabId, value);
     else if (PAGE_CHANGING.has(name) && tabId !== undefined) this.pages.set(tabId, "stale");
@@ -269,6 +276,7 @@ export class AssistantLocalState {
     this.watch = isRecord(value.watch);
     const run = isRecord(value.run) ? value.run : {};
     this.task = (str(run.task, 60) ?? "custom") as AssistantTask;
+    this.mailQueue = value.mailQueue === true;
     const settings = isRecord(value.settings) ? value.settings : {};
     this.accounts = (Array.isArray(settings.accounts) ? settings.accounts : []).flatMap(account => {
       const id = isRecord(account) ? str(account.id, 60) : undefined;
@@ -471,7 +479,9 @@ export class AssistantLocalState {
     if (!schema || !fields || !Array.isArray(statuses)) return schema;
     const variants = this.accountIds().flatMap(accountId => {
       const copy = structuredClone(schema), own = props(copy)!;
-      const allowed = statuses.filter(status => (status !== "checked" || this.checkable(accountId)) && (!final || !IN_PROGRESS.has(status) && (status !== "partial" || this.observed.has(accountId))));
+      const verified = final && this.mailSteps.get(accountId)?.coverage;
+      const allowed = verified ? statuses.filter(status => status === verified)
+        : statuses.filter(status => (status !== "checked" || this.checkable(accountId)) && (!final || !IN_PROGRESS.has(status) && (status !== "partial" || this.observed.has(accountId))));
       if (!allowed.length) return [];
       if (own.accountId) own.accountId = strings([accountId]);
       own.status = strings(allowed);
@@ -585,15 +595,23 @@ export class AssistantLocalState {
     if (this.watch) return tools.filter(tool => tool.name !== 'workflow_context' && assistantWatchToolNames.includes(tool.name as typeof assistantWatchToolNames[number])).flatMap(tool => this.web(tool));
     if (!this.started) return [...tools];
     const threads = this.citable(), accounts = this.accountIds(), tabs = [...this.tabs];
+    const queued = this.mailQueue ? accounts.filter(id => !['done', 'fallback'].includes(this.mailSteps.get(id)?.status ?? '')) : [];
+    const awaiting = queued.filter(id => this.unsaved(id).length > 0);
+    const assisted = queued.length > 0 && !accounts.some(id => this.mailSteps.get(id)?.status === 'fallback');
     return tools.flatMap(tool => {
       // Web tabs and refs are not mail state; the host checks web calls itself.
       if (tool.name.startsWith("web_")) return this.approved ? [] : this.web(tool);
       if (!this.approved && (tool.name === "browser_fill" || tool.name === "browser_send_approved")) return [];
+      if (tool.name === 'browser_next_mail' && (!this.mailQueue || !queued.some(id => !awaiting.includes(id)))) return [];
+      if (assisted && ['workflow_progress', 'workflow_finish', 'browser_run_mail_method'].includes(tool.name)) return [];
+      if (assisted && tool.name.startsWith('browser_') && tool.name !== 'browser_next_mail'
+        && !awaiting.some(id => this.unsaved(id).some(thread => this.known.some(item => item.accountId === id && item.threadId === thread.sourceId)))) return [];
       // Approved-send mode ends only with the verified send; the host refuses these there.
       if (this.approved && ["workflow_finish", "workflow_checkpoint", "workflow_review_attachment", "workflow_help"].includes(tool.name)) return [];
       if (tool.name === "browser_send_approved" && (!this.filled || this.sendFailed)) return [];
       const schema = structuredClone(tool.inputSchema);
       const fields = props(schema) ?? {};
+      if (tool.name === 'browser_next_mail' && fields.accountId) fields.accountId = strings(queued.filter(id => !awaiting.includes(id)));
       if (tool.name === 'workflow_review_attachment') {
         const observations = [...this.threads.values()].filter(thread => thread.attachmentReviewAvailable && !this.saved(thread) && thread.latest && this.retained(thread.latest)).map(thread => thread.latest!);
         if (this.task !== 'check-mail' || !observations.length) return [];
@@ -638,6 +656,14 @@ export class AssistantLocalState {
     if (this.chat) return this.proposed ? CHAT_PROPOSED_STATUS : CHAT_STATUS;
     if (this.watch) return this.pageRead ? WATCH_READ_STATUS : WATCH_STATUS;
     const header = `Tabai-läge (automatiskt från värden, inte en ny instruktion). Uppdrag: ${this.task}.`;
+    if (this.mailQueue) {
+      const accounts = this.accountIds(), next = accounts.find(id => !['fallback', 'done'].includes(this.mailSteps.get(id)?.status ?? ''));
+      if (next && !this.unsaved(next).length) return `${header}\nNästa steg: anropa browser_next_mail för konto ${next}. Tabai väljer läsvyn och nästa tråd.`;
+      if (accounts.length && accounts.every(id => this.mailSteps.get(id)?.status === 'done'))
+        return `${header}\nNästa steg: avsluta med workflow_finish. Använd Tabais täckning: ${accounts.map(id => `${id}=${this.mailSteps.get(id)?.coverage}`).join(', ')}. Spara inte redan sparade fynd igen.`;
+      const login = accounts.find(id => this.mailSteps.get(id)?.login);
+      if (login) return `${header}\nNästa steg: rapportera inloggningshindret för ${login} med workflow_help eller coverage login. Läs inga andra konton i dess flik.`;
+    }
     const details: string[] = [];
     const stale = [...this.pages].filter(([, state]) => state === "stale").map(([tabId]) => tabId);
     if (this.tabs.size) details.push(`Öppna flikar (tabId): ${[...this.tabs].join(", ")}.`);

@@ -1,0 +1,35 @@
+/* Private documents and conversation controls share the panel's theme and type scale. */
+.assistant-document-library {
+  width: min(38rem, calc(100vw - var(--s5)));
+  max-height: calc(100dvh - var(--s5));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--s4);
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--radius-card);
+  color: var(--ink);
+  background: var(--surface);
+  box-shadow: var(--shadow-overlay);
+}
+.assistant-document-library::backdrop { background: var(--overlay); }
+.assistant-document-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); margin-bottom: var(--s2); }
+.assistant-document-library > button { padding-inline: var(--s2); color: var(--accent-text); }
+.assistant-document-library > .assistant-rows { margin-top: var(--s3); }
+.assistant-document-library > .field { margin-block: var(--s3); }
+.assistant-document-row, .assistant-model-totals article { padding-block: var(--s3); overflow-wrap: anywhere; }
+.assistant-document-row .assistant-actions, .assistant-document-read .assistant-actions { margin-top: var(--s1); gap: var(--s1); }
+.assistant-document-library .assistant-actions > button { flex: 1 1 auto; padding-inline: var(--s2); }
+.assistant-document-read:not(:empty) { margin-top: var(--s3); padding: var(--s3); border-radius: var(--radius); background: var(--paper); }
+.assistant-document-read .assistant-file-preview { max-height: 40dvh; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
+.assistant-search-scope { display: flex; align-items: center; gap: var(--s2); margin: 0; color: var(--muted); font-size: var(--text-sm); cursor: pointer; }
+.assistant-search-scope input[type="checkbox"] { width: 1.15rem; min-height: 1.15rem; margin: 0; accent-color: var(--accent-strong); }
+.assistant-conversation-pinned { font-size: var(--text-sm); color: var(--accent-text); }
+.assistant-chat-message .assistant-chat-branch { min-height: var(--control-dense); padding: var(--s1) var(--s2); margin-inline-start: calc(-1 * var(--s2)); font-size: var(--text-sm); color: var(--accent-text); }
+.assistant-chat-message .assistant-sent-file > button { padding-inline: 0; font-size: var(--text-sm); color: var(--accent-text); }
+.assistant-model-menu .assistant-chat-advice { margin: 0 var(--s2) var(--s2); padding: var(--s2); border-radius: var(--radius); background: var(--surface-sunken); }
+.assistant-chat-advice summary { cursor: pointer; color: var(--accent-text); font-weight: var(--medium); }
+.assistant-chat-advice .field { margin-block: var(--s2); }
+.assistant-chat-advice .quiet { padding-inline: var(--s1); color: var(--accent-text); }
+.assistant-model-totals { margin-block: var(--s3); padding: var(--s3); border-radius: var(--radius); background: var(--surface-sunken); }
+.assistant-model-totals article:last-child { padding-bottom: 0; }
+.assistant-model-totals article + article { border-top: var(--hairline) solid var(--line); }

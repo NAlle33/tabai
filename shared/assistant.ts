@@ -69,7 +69,8 @@ export const assistantItemSchema = assistantFindingSchema.extend({
   status: z.enum(["open", "dismissed", "snoozed", "sending", "sent", "uncertain", "resolved"]),
   snoozedUntil: dateTimeSchema.optional(), updatedAt: dateTimeSchema,
   answer: z.string().max(4000).optional(), sendReceipt: z.string().max(2000).optional(),
-  draftEdited: z.boolean().optional(),
+  draftEdited: z.boolean().optional(), originalDraft: z.string().max(12000).optional(),
+  firstSeenAt: dateTimeSchema.optional(),
   feedback: z.enum(["no-reply"]).optional(),
   resolution: z.object({ reason: z.string().max(2000), messageId: z.string().max(500), sourceUrl: z.string().url().max(2000), sources: z.array(assistantSourceSchema).min(1).max(6), resolvedAt: dateTimeSchema }).strict().optional(),
   /**
@@ -95,6 +96,18 @@ export const assistantItemSchema = assistantFindingSchema.extend({
   autoAttempt: z.number().int().nonnegative().optional(),
 });
 export type AssistantItem = z.infer<typeof assistantItemSchema>;
+// List rows carry identity and state, without drafts, quoted mail or other detail content.
+export const assistantMailRowSchema = assistantItemSchema.pick({
+  id: true, revision: true, accountId: true, kind: true, title: true, sender: true, status: true, priority: true, snoozedUntil: true, feedback: true,
+}).extend({ draft: z.literal('').optional(), question: z.literal('1').optional(), answer: z.literal('1').optional(),
+  pendingFinding: z.literal(true).optional() }).strict();
+export type AssistantMailRow = z.infer<typeof assistantMailRowSchema>;
+export function assistantMailRow(item: AssistantItem): AssistantMailRow {
+  const { id, revision, accountId, kind, title, sender, status, priority, snoozedUntil, feedback } = item;
+  return { id, revision, accountId, kind, title, sender, status, priority, snoozedUntil, feedback,
+    ...(item.draft !== undefined ? { draft: '' } : {}), ...(item.question ? { question: '1' } : {}),
+    ...(item.answer ? { answer: '1' } : {}), ...(item.pendingFinding ? { pendingFinding: true } : {}) };
+}
 /** Mejl's Att göra list: everything still open, and sends whose outcome the user must see. */
 export const assistantInboxActive = (item: Pick<AssistantItem, 'status'>) => item.status === 'open' || item.status === 'uncertain' || item.status === 'sending';
 /** How Mejl labels an active item: a proposed reply, something that needs the user, or mail only to know about. */
@@ -143,6 +156,11 @@ export const assistantCoverageSchema = z.object({
   accountId: z.string().max(60), status: z.enum(["pending", "checking", "checked", "partial", "login", "unsupported", "failed"]),
   // The host adds its notes and keeps the message within 2000 UTF-16 units.
   message: maxUtf16Units(z.string(), 2000), checkedAt: dateTimeSchema.optional(),
+  mail: z.object({
+    remaining: z.number().int().nonnegative(), limitReached: z.literal(true).optional(), undated: z.number().int().nonnegative(),
+    unreadAttachments: z.number().int().nonnegative(), unreadFolders: z.array(z.string().max(200)).max(30),
+    inventory: z.enum(['rows', 'empty', 'unparsed', 'unknown']),
+  }).strict().optional(),
 }).strict();
 export type AssistantCoverage = z.infer<typeof assistantCoverageSchema>;
 export const assistantCheckpointSchema = z.object({
@@ -161,8 +179,13 @@ export const assistantReviewSchema = z.object({
   rows: z.array(z.object({ key: z.string().min(1).max(600), version: z.string().min(1).max(600) }).strict()).max(10),
 }).strict();
 export type AssistantReview = z.infer<typeof assistantReviewSchema>;
+export const assistantMailOpenSchema = z.object({
+  accountId: z.string().max(60), key: z.string().min(1).max(600), version: z.string().min(1).max(600), at: dateTimeSchema,
+}).strict();
+export type AssistantMailOpen = z.infer<typeof assistantMailOpenSchema>;
 export const assistantActivitySchema = z.object({
   stage: z.enum(["opening", "reading", "searching", "reviewing", "waiting", "complete", "error"]),
+  area: z.enum(['inbox', 'sent']).optional(),
   message: z.string().max(1000), accountId: z.string().max(60).optional(), tabId: z.number().int().positive().optional(),
   updatedAt: dateTimeSchema, reviewedThreads: z.number().int().nonnegative(),
 }).strict();
@@ -170,7 +193,9 @@ export type AssistantActivity = z.infer<typeof assistantActivitySchema>;
 export const assistantHelpSchema = z.object({ accountId: z.string().max(60), message: z.string().min(1).max(2000), code: z.enum(["login", "expand-thread", "unsupported", "browser"]), sourceUrl: z.string().url().max(2000).optional(), tabId: z.number().int().positive().optional(), reason: z.string().max(100).optional() }).strict();
 export type AssistantHelp = z.infer<typeof assistantHelpSchema>;
 export const assistantRunSchema = z.object({
+  usage: z.object({ inputTokens:z.number().int().nonnegative(), outputTokens:z.number().int().nonnegative(), costEur:z.number().nonnegative().optional() }).strict().optional(),
   id: z.string().max(100), task: assistantTaskSchema, label: z.string().max(200),
+  summaryItemId: z.string().min(1).max(100).optional(),
   agent: assistantAgentSettingsSchema.optional(), model: z.string().max(200).optional(),
   externalEffect: z.enum(['none', 'possible']).optional(),
   status: z.enum(["running", "waiting", "review", "paused", "failed"]),
@@ -190,9 +215,16 @@ export const assistantRunSchema = z.object({
   canContinue: z.boolean().optional(),
 }).strict();
 export type AssistantRun = z.infer<typeof assistantRunSchema>;
+/** A continuation retains the per-account allowance. Other interrupted accounts can still make progress. */
+export function assistantNeedsNewMailCheck(run: AssistantRun): boolean {
+  const gaps = run.coverage.filter(entry => entry.status !== 'checked');
+  return run.task === 'check-mail' && gaps.length > 0 && gaps.every(entry => entry.mail?.limitReached);
+}
 // A start refuses instructions over 12000 UTF-16 units, so a longer shortcut must not save.
 export const assistantShortcutSchema = z.object({ id: z.string().max(100), label: z.string().min(1).max(100), instructions: maxUtf16Units(z.string().min(1), 12000) }).strict();
+import { dailyViewSchema } from './assistant-daily';
 export const assistantWorkspaceSchema = z.object({
+  daily: dailyViewSchema.optional(),
   revision: z.number().int().nonnegative(), settings: assistantSettingsSchema,
   items: z.array(assistantItemSchema).max(100), shortcuts: z.array(assistantShortcutSchema).max(24),
   current: assistantRunSchema.optional(), history: z.array(assistantRunSchema).max(20),
@@ -206,6 +238,7 @@ export const assistantWorkspaceSchema = z.object({
   mailMethods: z.array(assistantMailMethodViewSchema).max(12).optional(),
   mailMethodsError: z.string().max(1000).optional(),
   itemPage: z.object({ offset: z.number().int().nonnegative(), total: z.number().int().nonnegative(), nextOffset: z.number().int().nonnegative().optional() }).optional(),
+  mailRows: z.array(assistantMailRowSchema).max(100).optional(),
   /** Open reply items for mail that had been opened without a reply; Mejl names the count after "Kollat". */
   openedUnanswered: z.number().int().nonnegative().optional(),
 }).strict();

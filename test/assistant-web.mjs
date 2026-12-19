@@ -12,6 +12,7 @@ import { AssistantWeb, AssistantWebError, ASSISTANT_WEB_PREVIEW_MS, assistantWeb
 import { assistantWatchToolNames, assistantWorkerMode, assistantWorkerToolNames, assistantWebToolNames, assistantWorkerWebLevel } from '../dist/assistant-tools.mjs';
 import { AssistantExecutor, ASSISTANT_PROMPT, ASSISTANT_WATCH_PROMPT, assistantChatPrompt, assistantTaskPrompt, assistantClaudeArgs, assistantClaudeMcpConfig, assistantCodexArgs } from '../dist/assistant-agent.mjs';
 import { AssistantChat } from '../dist/assistant-chat.mjs';
+import { assistantWatchOutcome } from '../dist/assistant-watches.mjs';
 import { AssistantBrowser, AssistantBrowserError, assistantBrowserDisconnected, assistantUrl } from '../dist/assistant-browser.mjs';
 import { AssistantController, validateAssistantAccount } from '../dist/assistant-controller.mjs';
 import { watchdog } from './watchdog.mjs';
@@ -232,7 +233,12 @@ try {
         if (name === 'tabs_create_mcp') { const tab = { tabId: state.next++, url: 'about:blank', title: '', incognito: state.incognito }; state.tabs.push(tab); return { tabId: tab.tabId }; }
         if (name === 'tabs_close_mcp') { state.tabs = state.tabs.filter(tab => tab.tabId !== args.tabId); return { ok: true }; }
         // A server redirect: the tab ends on the table's address, as Chrome would report it.
-        if (name === 'navigate') { const tab = state.tabs.find(item => item.tabId === args.tabId); tab.url = options.redirects?.[args.url] ?? args.url; tab.title = 'Sida'; return { ok: true }; }
+        if (name === 'navigate') {
+          if (options.unreachable === args.url) throw new Error('net::ERR_NAME_NOT_RESOLVED');
+          const tab = state.tabs.find(item => item.tabId === args.tabId);
+          tab.url = options.redirects?.[args.url] ?? args.url; tab.title = 'Sida';
+          return { ...tab, status: 'complete', ...options.navigation };
+        }
         if (name === 'javascript_tool') {
           if (args.text.includes('__tabaiIsolationProbe')) {
             if (args.text.startsWith('(globalThis.__tabaiIsolationProbe=')) state.probe = JSON.parse(args.text.slice('(globalThis.__tabaiIsolationProbe='.length, args.text.lastIndexOf(',')));
@@ -690,6 +696,25 @@ try {
     assert.deepEqual(failures, [], 'guided web predicates and scroll');
   }
 
+  // A thread summary exposes only confirmed thread text, even when full browser tools are enabled elsewhere.
+  {
+    const executor=new AssistantExecutor(directory,directory), finished=[];
+    const context={settings:{accounts:[{id:'one',enabled:true}],web:{level:'act',fullAccess:true}},
+      items:[{id:'item',accountId:'one',threadId:'thread',sourceUrl:'https://mail.google.com/mail/u/0/#inbox/abc'}],
+      run:{summaryItemId:'item',task:'custom',accountId:'one',threadId:'thread'}};
+    const execution={context,browser:{open:async()=>({accountId:'one',sourceId:'other',view:'detail',text:'not selected'})},
+      callbacks:{finish:async result=>finished.push(result)}};
+    await assert.rejects(executor.dispatch(execution,'workflow_context',{}),/verifiera rätt tråd/);
+    execution.browser.open=async()=>({accountId:'one',sourceId:'thread',view:'detail',text:'chosen',page:'other mail',historyComplete:true});
+    const result=await executor.dispatch(execution,'workflow_context',{});
+    assert.equal(result.thread.text,'chosen'); assert.ok(!JSON.stringify(result).includes('other mail'));
+    for (const name of ['browser_open','browser_click','web_search','mcp_browser_call','workflow_checkpoint','browser_send_approved'])
+      await assert.rejects(executor.dispatch(execution,name,{}),/bara workflow_context/);
+    await assert.rejects(executor.dispatch(execution,'workflow_finish',{result:{findings:[],resolutions:[{}]}}),/utan ändringar/);
+    await executor.dispatch(execution,'workflow_finish',{result:{findings:[],coverage:[],summary:'Decision'}});
+    assert.equal(finished[0].coverage[0].accountId,'one'); assert.equal(finished[0].summary,'Decision');
+    await executor.close();
+  }
   // The executor refuses web tools above the configured level, before anything runs.
   {
     const executor = new AssistantExecutor(directory, directory);
@@ -812,11 +837,61 @@ try {
     executor.webTool = async (_execution, tool) => ({ tabId: 1, tool });
     await executor.dispatch(run, 'web_open', { url: 'https://elpriset.example/' }); await executor.dispatch(run, 'web_read', { tabId: 1 }); await executor.dispatch(run, 'web_read', { tabId: 1, offset: 100 });
     await executor.dispatch(run, 'watch_report', { changed: false, summary: 'Nu 48 öre/kWh.', value: { amount: 48, unit: 'öre/kWh' } });
-    assert.deepEqual(reports.at(-1), { changed: false, summary: 'Nu 48 öre/kWh.', activity: [], value: { amount: 48, unit: 'öre/kWh' }, web: { succeeded: ['web_open', 'web_read'] } });
+    assert.deepEqual(reports.at(-1), { changed: false, summary: 'Nu 48 öre/kWh.', activity: [], value: { amount: 48, unit: 'öre/kWh' }, web: { succeeded: ['web_open', 'web_read'], sources: [] } });
+    assert.equal(assistantWatchOutcome(reports.at(-1), run.context.watch.target, true).status, 'failed', 'a success without an observed URL is no page evidence');
     run = watchRun('watch-value-unreadable');
     await executor.dispatch(run, 'watch_report', { changed: false, summary: 'Felsida.', readable: false, value: { amount: 1, unit: 'kr' } });
     assert.equal(reports.at(-1).value, undefined, 'an unreadable source has no value');
     delete executor.webTool;
+    const url = 'https://elpriset.example/', landed = 'https://elpriset.example/dagens-pris';
+    const web = { strictIncognito: true, searchOnly: true, allowedUrls: [url] };
+    run = watchRun('watch-selection');
+    run.context.watch.selection = { kind: 'threshold', text: '122 öre/kWh', threshold: 100, direction: 'below', initial: { amount: 122, unit: 'öre/kWh' } };
+    const selectionPage = fake({ web, pageText: 'Elpris nu 48 öre/kWh.' });
+    executor.webSession = async () => selectionPage.web;
+    await assert.rejects(executor.dispatch(run, 'web_search', { query: 'elpris' }), /valda sidan/);
+    await assert.rejects(executor.dispatch(run, 'web_open', { url: landed }), /valda sidan/);
+    await executor.dispatch(run, 'web_open', { url });
+    await executor.dispatch(run, 'watch_report', { changed: false, summary: 'Nu 48 öre/kWh.', observed: '48 öre/kWh', value: { amount: 48, unit: 'öre/kWh' } });
+    const verified = assistantWatchOutcome(reports.at(-1), run.context.watch.target, true, run.context.watch);
+    assert.deepEqual([verified.status, verified.changed, verified.observed], ['ok', true, '48 öre/kWh'], 'a selection is evaluated from its verified page quote');
+    assert.equal(JSON.stringify(verified).includes('Elpris nu'), false, 'the source page text stays transient');
+    const outcome = async run => {
+      await executor.dispatch(run, 'watch_report', { changed: true, summary: 'Nu 48 öre/kWh.', value: { amount: 48, unit: 'öre/kWh' } });
+      return assistantWatchOutcome(reports.at(-1), run.context.watch.target, true);
+    };
+    run = watchRun('watch-other-page');
+    const unavailable = fake({ web, unreachable: url });
+    executor.webSession = async () => unavailable.web;
+    await assert.rejects(executor.dispatch(run, 'web_open', { url }), /ERR_NAME_NOT_RESOLVED/);
+    const hits = await executor.dispatch(run, 'web_search', { query: 'elpris' });
+    const hit = await executor.dispatch(run, 'web_open', { url: hits.results[0].url });
+    await executor.dispatch(run, 'web_read', { tabId: hit.tabId });
+    await executor.dispatch(run, 'web_find', { tabId: hit.tabId, query: 'pris' });
+    const wrongPage = await outcome(run);
+    assert.deepEqual([wrongPage.status, wrongPage.changed, wrongPage.value], ['failed', false, undefined], 'a readable search hit cannot replace the unavailable target');
+    for (const [name, navigation, expected] of [['verified', {}, 'ok'], ['moved', { url }, 'failed'], ['timeout', { note: 'load timed out' }, 'failed']]) {
+      run = watchRun(`watch-redirect-${name}`);
+      const redirected = fake({ web, redirects: { [url]: landed }, navigation });
+      executor.webSession = async () => redirected.web;
+      await executor.dispatch(run, 'web_open', { url });
+      assert.equal((await outcome(run)).status, expected, `redirect ${name} must agree with the completed navigation`);
+    }
+    delete executor.webSession;
+    // Raw tools can return an image with no URL. Their own session must have shown the right page throughout the read.
+    for (const [name, after, expected] of [['verified', landed, 'ok'], ['moved', 'https://elsewhere.example/', 'failed']]) {
+      run = watchRun(`watch-full-${name}`);
+      run.context.settings.web = { level: 'off', login: false, fullAccess: true };
+      const tab = { tabId: 7, url: landed, status: 'complete' }, raw = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
+      executor.fullBrowser = { conversationId: `watch:${run.context.run.id}`, session: { drainActivity: () => [], close: async () => {}, call: async name => {
+        if (name === 'navigate') return raw(tab);
+        if (name === 'tabs_context_mcp') return raw({ tabs: [tab] });
+        assert.equal(name, 'screenshot'); tab.url = after; return { content: [{ type: 'image', data: JPEG.toString('base64'), mimeType: 'image/jpeg' }] };
+      } } };
+      await executor.dispatch(run, 'mcp_browser_call', { name: 'navigate', arguments: { tabId: 7, url } });
+      await executor.dispatch(run, 'mcp_browser_call', { name: 'screenshot', arguments: { tabId: 7 } });
+      assert.equal((await outcome(run)).status, expected, `full access ${name}`);
+    }
     await executor.close();
     // The connection codes from shared/protocol.ts, read from the server's "CODE: message" text.
     for (const code of ['NO_EXTENSION', 'NO_BRIDGE', 'NO_SESSION', 'SW_ERROR', 'TIMEOUT', 'SESSION_BUSY', 'QUEUE_FULL']) assert.equal(assistantBrowserDisconnected(new AssistantBrowserError('failed', 'browser-tool', `${code}: x`, code)), true, code);

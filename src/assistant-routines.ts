@@ -175,3 +175,5 @@ export class AssistantRoutines {
     });
   }
 }
+
+export { stateSchema as routineStateSchema };

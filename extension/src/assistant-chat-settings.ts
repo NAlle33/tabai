@@ -25,6 +25,7 @@ export function chatModelSelect(name: string): HTMLSelectElement {
   return select;
 }
 export const assistantEuros = (value: number) => `${value > 0 && value < 0.000001 ? value.toLocaleString('sv-SE', { notation: 'scientific', maximumSignificantDigits: 4 }) : value.toLocaleString('sv-SE', { minimumFractionDigits: 2, maximumFractionDigits: 6 })} EUR`;
+export const assistantElapsed = (ms: number) => ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toLocaleString('sv-SE', { maximumFractionDigits: 1 })} s`;
 let sequence = 0;
 /** The chat services' own controls. Each section is placed on its own settings page. */
 export class AssistantChatSettings {
@@ -45,6 +46,7 @@ export class AssistantChatSettings {
   private modelSaving = false;
   readonly budget = section('Berget · användning och budget', 'budget', 'Kostnaden för Codex- och Claude-abonnemang uppskattas inte här.');
   private budgetSummary = node('div', '', 'assistant-budget-summary');
+  private totals = node('section', '', 'assistant-model-totals');
   private budgetLimit = field('Budgetgräns per period (EUR)', 'berget-budget', '', false, this.namespace);
   private budgetStatus = node('p', '', 'muted');
   private budgetDirty = false;
@@ -76,6 +78,7 @@ export class AssistantChatSettings {
     }
     this.modelStatus.setAttribute('role', 'status');
     this.models.append(this.modelStatus);
+    this.budget.append(this.totals);
     this.connections.append(this.connectionRows);
     this.key.input.type = 'password'; this.key.input.autocomplete = 'off'; this.key.input.maxLength = 4096; this.key.input.spellcheck = false;
     this.key.input.oninput = () => { this.keyVersion++; this.controls(); }; this.keySave.type = 'submit'; this.keySave.className = 'primary';
@@ -126,6 +129,17 @@ export class AssistantChatSettings {
   }
   update(view?: AssistantChatView) {
     this.view = view; if (!view) return;
+    const rows = view.modelTotals ?? [];
+    this.totals.hidden = !rows.length;
+    this.totals.replaceChildren(node('h4', 'Svarstid och kostnad per modell'),
+      node('p', 'Alla sparade samtal. Tiden gäller hela svaret eller uppdraget, inklusive verktyg och väntan. Bara rapporterade kostnader räknas.', 'muted'));
+    for (const row of rows) {
+      const item = node('article');
+      const duration = row.timed ? `Snitt ${assistantElapsed(row.elapsedMs / row.timed)} (${row.timed} av ${row.count})` : 'Tid saknas';
+      const cost = row.priced ? `${assistantEuros(row.costEur)} (${row.priced} av ${row.count})` : 'Kostnad saknas';
+      item.append(node('strong', `${assistantModelName(row.model)} · ${row.kind === 'chat' ? 'Chatt' : 'Uppdrag'}`), node('p', `${duration} · ${cost}`, 'muted'));
+      this.totals.append(item);
+    }
     if (!this.modelSaving) { this.chatModel.value = view.model; this.taskModel.value = view.taskModel || view.model; }
     if (!this.keySaving) this.keyStatus.textContent = view.berget.message;
     const connectionKey = JSON.stringify(view.connections);

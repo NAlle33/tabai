@@ -234,6 +234,26 @@ try {
   assert.equal(handoffRestart.executor.context.settings.agent.backend, 'claude', 'the explicit choice survives restart');
   await handoffRestart.request('stop');
 
+  const timed = create(); await configure(timed);
+  await timed.request('start', { task: 'check-mail' });
+  const opening = { accountId: gmail.id, key: 'gmail:native', version: 'gmail:message:latest', at: new Date().toISOString() };
+  await timed.executor.callbacks.mailOpen(opening);
+  await timed.executor.callbacks.checkpoint(checkpoint, { summary: '', findings: [], coverage: [] });
+  const partialMail = { accountId: gmail.id, status: 'partial', message: 'Tidsgränsen nåddes.',
+    mail: { remaining: 2, undated: 1, unreadAttachments: 0, unreadFolders: [], inventory: 'rows' } };
+  await timed.executor.callbacks.exit('Tidsgränsen nåddes.', 'run', { mailCoverage: [partialMail] });
+  const timedView = (await timed.request('status')).assistant;
+  assert.equal(timedView.current.status, 'review');
+  assert.equal(timedView.current.activity.reviewedThreads, 1);
+  assert.deepEqual(timedView.current.coverage, [partialMail]);
+  assert.equal(timedView.lastChecks[`check-mail:${gmail.id}`], undefined);
+  await timed.controller.close();
+  const timedRestart = create(timed.dir);
+  await timedRestart.request('resume', { runId: timedView.current.id });
+  assert.deepEqual(timedRestart.executor.context.run.checkpoints, [checkpoint]);
+  assert.deepEqual(timedRestart.executor.context.mailOpens, [opening], 'native opening intent survives a restart even when the run timed out');
+  await timedRestart.request('stop');
+
   // All saved sources share local search, including archives and records outside the current page.
   const searchable = create(); await configure(searchable);
   const foundMail = await scan(searchable, Array.from({ length: 15 }, (_, index) => finding({ threadId: `search-${index}`, title: `Mejl ${index}`, summary: index === 0 ? 'Orkidé beslutsunderlag' : 'Annat underlag' })));
@@ -543,8 +563,16 @@ try {
     sources: Array.from({ length: 6 }, (_, source) => ({ observationId: `large-${index}-${source}`, quote: '語'.repeat(1000) })) }));
   view = await scan(bounded, large);
   assert.equal(view.itemPage.total, 60);
+  assert.equal(view.mailRows.length, 60);
   assert.ok(Buffer.byteLength(JSON.stringify(view)) < 1_500_000, 'worst-case Unicode view stays below the panel transport ceiling');
   assert.ok(view.items.length < 60);
+  const outsidePage = view.mailRows.find(row => !view.items.some(item => item.id === row.id));
+  assert.equal(outsidePage.draft, '', 'the search index exposes draft presence without its contents');
+  assert.equal(outsidePage.sources, undefined);
+  const fetched = (await bounded.request('status', { mailItemId: outsidePage.id })).assistantMailItem;
+  assert.equal(fetched.id, outsidePage.id);
+  assert.equal(fetched.draft, '字'.repeat(12000));
+  assert.equal((await bounded.request('status')).assistant.itemPage.offset, 0, 'reading an off-page item does not change paging for another panel');
   const next = view.itemPage.nextOffset;
   view = (await bounded.request('history', { offset: String(next) })).assistant;
   assert.equal(view.itemPage.offset, next);

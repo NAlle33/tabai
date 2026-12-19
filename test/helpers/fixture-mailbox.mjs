@@ -97,6 +97,9 @@ export function attachFixtureMailbox(browser, account, threads, options = {}) {
     if (fn.name === 'identityScript') return [account.email];
     if (fn.name === 'identityMenuScript') return false;
     if (fn.name === 'messageMetadataScript') return metadata();
+    if (!fn.name && args[0] === account.provider && fn.toString().includes('nth-of-type')) {
+      return listing().threads.length ? { ref: 'ref_20' } : undefined;
+    }
     if (!fn.name && args[0] === 'ref_1') return searchFocused;
     if (fn.name === 'elementScript') {
       const row = refs.get(args[0]);

@@ -45,5 +45,12 @@ try {
   await handleAssistantNotice({ ...notice, id: '4'.repeat(64), kind: 'routine', routineTitle: 'Veckans elpris', watchEvent: 'paused' });
   await handleAssistantNotice({ ...notice, id: '5'.repeat(64), kind: 'routine', routineTitle: 'Veckans elpris', answer: 'Elpriset sjönk.' });
   assert.equal(alerts.length, 6, 'a routine notice names its routine, and routine and watch fields stay with their own kind');
+  const digest = { ...notice, id: '6'.repeat(64), kind: 'watch', watchCount: 3 };
+  await handleAssistantNotice(digest); await handleAssistantNotice(digest);
+  assert.equal(alerts.length, 7);
+  assert.deepEqual([alerts.at(-1).value.title, alerts.at(-1).value.message], ['Bevakningar under tysta timmar', '3 händelser väntar i samtalet Bevakningar.']);
+  await handleAssistantNotice({ ...digest, id: '7'.repeat(64), kind: 'mail' });
+  await handleAssistantNotice({ ...digest, id: '8'.repeat(64), watchEvent: 'paused' });
+  assert.equal(alerts.length, 7, 'a digest belongs only to a watch and cannot also be a pause');
   console.log('Assistant notifications: optional permission, counts-only payload, serialized durable deduplication, restart and ambiguous dispatch fences passed');
 } finally { delete globalThis.chrome; stopWatchdog(); }

@@ -69,6 +69,27 @@ try {
   assert.equal(restarted.selected.messages[1].card.status, 'uncertain');
   assert.equal(restarted.memories.length, 0, 'restart never reapplies an uncertain action');
   assert.equal(snapshot(restartDir).conversations[0].messages[1].card.status, 'uncertain');
+  {
+    const saved = new AssistantConversations(join(directory, 'branches')), id = saved.selected.id;
+    const first = message('Första frågan'), last = message('Fortsätt här');
+    await saved.edit(id, conversation => {
+      conversation.context = { kind: 'case', id: 'case-id', label: 'Privat ärende', revision: 1 };
+      conversation.moduleTarget = { moduleId: 'module', runId: 'run' };
+      conversation.messages.push(first, restarted.selected.messages[1], { ...message('Modulsvar'), moduleDialogue: true },
+        { ...message('Ett svar'), role: 'assistant', continuation: { userId: first.id, effect: 'possible' } }, last, message('Efter grenen'));
+    });
+    const updatedAt = saved.selected.updatedAt;
+    await saved.pin(id, true);
+    await saved.branch(id, last.id);
+    const reloaded = new AssistantConversations(join(directory, 'branches'));
+    assert.equal(reloaded.find(id).updatedAt, updatedAt, 'pinning is not new activity');
+    assert.equal(reloaded.find(id).pinned, true);
+    assert.equal(reloaded.find(id).messages[1].card.status, 'uncertain', 'branching leaves the recorded outcome untouched');
+    assert.deepEqual(reloaded.selected.messages.map(entry => entry.text), [first.text, 'Ett svar', last.text]);
+    assert.equal(reloaded.selected.messages[1].continuation, undefined);
+    assert.ok(!reloaded.selected.pinned && !reloaded.selected.context && !reloaded.selected.moduleTarget);
+    await assert.rejects(reloaded.branch(reloaded.selected.id, first.id), /tidigare meddelande/);
+  }
 
   const bounds = new AssistantConversations(join(directory, 'bounds'));
   await bounds.edit(bounds.selected.id, conversation => { conversation.messages = Array.from({ length: 20 }, () => message('x'.repeat(16000))); });
@@ -82,6 +103,36 @@ try {
   }), /Samtalsarkivet är fullt/);
   await Promise.all([bounds.rename(bounds.selected.id, 'Namn'), bounds.saveMemory({ label: 'Samtidig', value: 'Sparas också', scope: 'general' })]);
   assert.equal(bounds.selected.title, 'Namn'); assert.equal(bounds.memories.length, 1, 'serialized changes preserve both operations');
+
+  const logDir = join(directory, 'routine-log'), logs = new AssistantConversations(logDir);
+  const pendingReply = { ...message('Pågår'), role: 'assistant', status: 'pending' };
+  const logId = await logs.postRoutine(pendingReply);
+  const old = Array.from({ length: 24 }, () => ({ ...message('x'.repeat(16000)), role: 'assistant' }));
+  await logs.edit(logId, log => { log.messages.push(...old); });
+  const latest = { ...pendingReply, id: randomUUID() };
+  await logs.postRoutine(latest);
+  assert.equal(logs.find(logId).messages.length, 26, 'the small placeholder fits without pruning');
+  const answer = '漢'.repeat(16000);
+  assert.equal(await logs.finishRoutine(logId, latest.id, { text: answer, status: 'complete' }), true);
+  const persisted = () => snapshot(logDir).conversations.find(log => log.id === logId);
+  assert.equal(persisted().messages.at(-1).text, answer, 'the whole multi-byte answer survives on disk');
+  assert.deepEqual(persisted().messages.slice(0, 2).map(item => item.id), [pendingReply.id, old[3].id], 'only the oldest completed messages give way');
+  const next = { ...message('å'.repeat(16000)), role: 'assistant' };
+  await logs.postRoutine(next);
+  assert.equal(persisted().messages.at(-1).id, next.id, 'a long message also fits on insertion');
+  assert.deepEqual(persisted().messages[0], pendingReply, 'another active reply is protected through both writes');
+  const activity = { ...message(''), role: 'system', webActivity: Array(40).fill('漢'.repeat(300)) };
+  await logs.postRoutineActivity(logId, pendingReply.id, activity);
+  assert.deepEqual(persisted().messages.at(-1), activity, 'the web record before a reply also makes room by byte size');
+  assert.deepEqual(persisted().messages[0], pendingReply);
+  assert(Buffer.byteLength(JSON.stringify(persisted())) <= 400_000);
+  await logs.clear(logId);
+  await logs.postRoutineActivity(logId, pendingReply.id, activity);
+  assert.equal(await logs.finishRoutine(logId, pendingReply.id, { text: 'För sent', status: 'complete' }), false);
+  assert.deepEqual(persisted().messages, [], 'a late reply cannot recreate a cleared log');
+  await logs.remove(logId);
+  await logs.postRoutineActivity(logId, pendingReply.id, activity);
+  assert.equal(logs.routineConversationId, undefined, 'late activity never recreates a deleted log');
 
   const corruptDir = join(directory, 'corrupt'); mkdirSync(corruptDir); writeFileSync(join(corruptDir, 'chat.json'), '{broken');
   const corrupt = new AssistantConversations(corruptDir); await corrupt.ready();

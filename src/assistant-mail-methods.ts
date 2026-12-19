@@ -81,3 +81,5 @@ export class AssistantMailMethods {
     });
   }
 }
+
+export { stateSchema as methodStateSchema };

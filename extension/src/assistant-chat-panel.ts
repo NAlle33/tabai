@@ -1,10 +1,12 @@
 import { modelContinuation, setContinuationBusy } from './assistant-model-continuation';
 import { node } from './module-views';
 import { button, field, icon, iconButton, popover, type AssistantAction, type IconName } from './assistant-controls';
-import { ASSISTANT_WEB_ACTIVITY_HEADING, assistantChatModels, type AssistantChatView, type AssistantChatMessage } from '../../shared/assistant-chat';
+import { ASSISTANT_WEB_ACTIVITY_HEADING, assistantBranchMessage, assistantChatModels, type AssistantChatView, type AssistantChatMessage } from '../../shared/assistant-chat';
 import { assistantCompareAmount, assistantCompareTotal, type AssistantChatCompare } from '../../shared/assistant-chat';
-import { AssistantChatSettings, assistantBackends, assistantEuros as euros, assistantModelName, assistantPrivacy } from './assistant-chat-settings';
+import { AssistantChatSettings, assistantBackends, assistantElapsed, assistantEuros as euros, assistantModelName, assistantPrivacy } from './assistant-chat-settings';
 import { AssistantChatFiles, renderChatFile } from './assistant-chat-files';
+import { AssistantChatLibrary } from './assistant-chat-library';
+import { AssistantChatAdvice } from './assistant-chat-advice';
 import { AssistantActiveTab, assistantReadPage, type AssistantActivePage } from './assistant-page-share';
 import { assistantLinkQuestion, assistantPageAddress, assistantPageFile, assistantPageIsMail, assistantSelectionFile, assistantShareablePage } from '../../shared/assistant-page';
 import { watchAssistantPanelRequests, type AssistantPanelRequest } from './assistant-context-menu';
@@ -24,6 +26,7 @@ export interface AssistantChatHooks {
   openSettings: (page: 'accounts' | 'models') => void;
   /** Opens the list of watches from the fixed row in the conversation list. */
   showWatches: () => void;
+  watchSelection?: (page: AssistantActivePage) => void;
   showRoutines?: () => void;
   showCase?: (id: string) => void;
   /** Fetches a piece of an approval card's image; without it a card says that it has no image. */
@@ -86,6 +89,8 @@ export class AssistantChatPanel {
   private plus = iconButton('plus', 'Bifoga filer eller öppna lokala verktyg', () => {}, 'assistant-plus');
   private plusMenu = node('div', '', 'assistant-menu assistant-plus-menu');
   private attach = button('', () => { this.plusPopover.close(); this.files.openPicker(); }, 'assistant-menu-item');
+  private documents = button('', () => { this.plusPopover.close(); this.library.open(); }, 'assistant-menu-item');
+  private library: AssistantChatLibrary;
   private tools = button('', () => { this.plusPopover.close(); this.hooks.showTools(); }, 'assistant-menu-item');
   private plusPopover: { close: () => void };
   private modelButton = node('button', '', 'assistant-model-trigger');
@@ -93,12 +98,15 @@ export class AssistantChatPanel {
   private modelMenu = node('div', '', 'assistant-menu assistant-model-menu');
   private modelPopover: { close: () => void };
   private modelSaving = false;
+  private advice = new AssistantChatAdvice(() => ({ view: this.view, draft: this.input.input.value }), id => void this.chooseModel(id));
   private clear = button('', () => void this.newConversation(), 'assistant-conversation-new');
   private conversations = node('div', '', 'assistant-conversation-list');
   private searchResults = node('section', '', 'assistant-local-search-results');
   private searchKey = '';
   private focusRequest?: string;
   private search = field('Sök sparat', 'conversation-search', '', false, this.namespace);
+  private chatOnly = node('input');
+  private scope = node('label', '', 'assistant-search-scope');
   private conversationContent = node('div', '', 'assistant-conversation-content');
   private sidebar = node('nav', '', 'assistant-conversation-sidebar');
   private drawer = node('dialog', '', 'assistant-conversation-drawer');
@@ -146,6 +154,7 @@ export class AssistantChatPanel {
     this.act = (operation, input) => { if (this.success) { this.success = false; this.status.textContent = ''; } return act(operation, input); };
     this.settings = new AssistantChatSettings(act);
     this.files = new AssistantChatFiles(this.composer, this.act, () => this.controls(), hooks.quiet);
+    this.library = new AssistantChatLibrary(this.namespace, this.act, this.files);
     this.activeTab = new AssistantActiveTab(() => this.renderShare());
     this.previews = new AssistantApprovalPreviews(hooks.preview);
     this.sidebar.setAttribute('aria-label', 'Dina samtal');
@@ -155,15 +164,18 @@ export class AssistantChatPanel {
     this.clear.append(icon('compose'), node('span', 'Nytt samtal'));
     this.search.input.type = 'search'; this.search.input.maxLength = 200; this.search.input.placeholder = 'Sök chatt, mejl och bilagor'; this.searchResults.setAttribute('aria-label', 'Lokala sökträffar'); this.searchResults.setAttribute('aria-live', 'polite'); this.searchResults.hidden = true;
     this.search.wrapper.classList.add('assistant-conversation-search'); this.search.wrapper.querySelector('label')!.classList.add('visually-hidden');
-    this.search.input.oninput = () => {
+    this.chatOnly.type = 'checkbox'; this.scope.append(this.chatOnly, node('span', 'Bara i samtal'));
+    this.scope.hidden = true;
+    this.chatOnly.onchange = this.search.input.oninput = () => {
       clearTimeout(this.searchTimer); this.queuedSearch = undefined; const query = this.search.input.value.trim();
+      this.search.input.placeholder = this.chatOnly.checked ? 'Sök i alla sparade samtal' : 'Sök chatt, mejl och bilagor';
       this.searchResults.hidden = !query; this.searchResults.replaceChildren(node('p', query ? 'Söker i sparade uppgifter på den här datorn…' : '', 'muted')); this.searchKey = '';
       this.searchTimer = setTimeout(() => this.runSearch(query), 200);
     };
     const watchText = node('span', '', 'assistant-watch-entry-text'); watchText.append(node('span', 'Bevakningar', 'assistant-watch-entry-title'), this.watchDetail);
     this.watchMarker.append(node('span', 'Ny träff', 'visually-hidden')); this.watchMarker.hidden = true;
     this.watchEntry.append(icon('globe'), watchText, this.watchMarker); this.watchEntry.hidden = true;
-    this.conversationContent.append(head, this.clear, this.search.wrapper, this.searchResults, this.watchEntry, this.conversations);
+    this.conversationContent.append(head, this.clear, this.search.wrapper, this.scope, this.searchResults, this.watchEntry, this.conversations);
     this.media.addEventListener('change', this.onMedia); this.placeConversations();
     this.drawer.addEventListener('close', () => { this.placeConversations(); if (this.restoreDrawerFocus) this.drawerReturn?.focus({ preventScroll: true }); this.restoreDrawerFocus = true; });
 
@@ -184,9 +196,10 @@ export class AssistantChatPanel {
     this.status.setAttribute('role', 'status');
 
     this.attach.append(icon('attach'), this.menuText('Bifoga filer', 'PDF, Word, text eller bilder · högst 5 filer, 10 MB per fil'));
+    this.documents.append(icon('compose'), this.menuText('Dokumentbibliotek', 'Spara, läs och återanvänd egna filer på datorn'));
     this.tools.append(icon('tools'), this.menuText('Lokala verktyg', 'Starta ett installerat verktyg eller granska en körning'));
     this.tools.hidden = true; this.plusMenu.setAttribute('aria-label', 'Lägg till');
-    this.plusMenu.append(this.attach, this.tools);
+    this.plusMenu.append(this.attach, this.documents, this.tools);
     this.plusPopover = popover(this.plus, this.plusMenu, () => this.controls());
     this.modelButton.type = 'button'; this.modelButton.append(this.modelLabel, icon('down'));
     this.modelMenu.setAttribute('aria-label', 'Chattmodell');
@@ -201,12 +214,12 @@ export class AssistantChatPanel {
     this.composer.append(this.share, this.chips, this.files.element, this.input.wrapper, toolbar, this.status);
     this.composer.onsubmit = event => { event.preventDefault(); void this.submit(); };
     this.thread.append(this.empty, this.log, this.announcer, this.composer, this.plusMenu, this.modelMenu);
-    this.element.append(this.sidebar, this.thread, this.drawer, this.previews.dialog); this.controls();
+    this.element.append(this.sidebar, this.thread, this.drawer, this.previews.dialog, this.library.dialog); this.controls();
     this.stopRequests = watchAssistantPanelRequests(this.element, request => void this.panelRequest(request));
   }
   /** The conversation's name for the panel header. */
   get title() { return this.view?.title || 'Nytt samtal'; }
-  dispose() { clearTimeout(this.searchTimer); this.media.removeEventListener('change', this.onMedia); this.drawer.close(); this.files.dispose(); this.activeTab.dispose(); this.previews.dispose(); this.stopRequests(); }
+  dispose() { clearTimeout(this.searchTimer); this.media.removeEventListener('change', this.onMedia); this.drawer.close(); this.library.dialog.close(); this.files.dispose(); this.activeTab.dispose(); this.previews.dispose(); this.stopRequests(); }
   setTimezone(timezone: string) { this.timezone = timezone; }
   /** The list is open: every hit shown so far counts as seen. */
   watchesSeen() { const latest = latestHit(this.view?.watches ?? []); if (latest > this.watchesSeenAt) { this.watchesSeenAt = latest; this.renderWatchEntry(); } }
@@ -290,6 +303,7 @@ export class AssistantChatPanel {
     if (!address || !label) { this.files.showError('Bara vanliga webbsidor kan delas, inte Chromes egna sidor, tilläggssidor eller lokala filer.'); return; }
     if (assistantPageIsMail(address)) { this.files.showError('Mejlen hanteras i Mejl.'); return; }
     const page: AssistantActivePage = { tabId: request.tabId, windowId: request.windowId, address, label, mail: false };
+    if (request.kind === 'watch') { this.closeDrawerForChat(); this.hooks.watchSelection?.(page); return; }
     const blocked = this.view?.unavailable || (this.hostBusy || this.submitting ? 'Tabai är upptagen. Vänta en stund och försök igen.' : '')
       || (this.sharing.has(page.tabId) ? 'Sidan läses redan.' : '') || this.files.blocked;
     if (blocked) { this.files.showError(blocked); return; }
@@ -318,7 +332,7 @@ export class AssistantChatPanel {
   /** Runs a typed query, or keeps it (the latest only) while the card is busy and the host would refuse it. */
   private runSearch(query: string) {
     if (this.hostBusy) { this.queuedSearch = query; return; }
-    void this.act('correct', { action: 'assistant-search', query });
+    void this.act('correct', { action: 'assistant-search', query, ...(this.chatOnly.checked ? { scope: 'chat' } : {}) });
   }
   private sendBlocked() { const missingKey = this.view?.model.startsWith('berget:') && !this.view.berget.configured; return !this.view || !!this.view.unavailable || !!missingKey || this.submitting || this.hostBusy || !!this.view.busy || this.caseTarget()?.messaging === 'busy'; }
   private controls() {
@@ -329,6 +343,8 @@ export class AssistantChatPanel {
     this.block(this.stop, !this.view?.busy || this.submitting || this.hostBusy); this.stop.hidden = !this.view?.busy;
     this.block(this.clear, unavailable || this.submitting || this.hostBusy);
     this.block(this.attach, !!this.files.blocked); this.attach.title = this.files.blocked;
+    this.documents.hidden = !this.view?.library;
+    this.block(this.documents, this.hostBusy);
     this.block(this.modelButton, unavailable || this.modelSaving || this.hostBusy || !!this.view?.busy);
     this.modelMenu.querySelectorAll<HTMLInputElement>('input[type="radio"]').forEach(radio => { radio.disabled = this.modelButton.disabled; });
     for (const control of this.quick.querySelectorAll<HTMLButtonElement>('button')) this.block(control, unavailable || (control.dataset.quick === 'task' && this.mailReady && (this.submitting || this.hostBusy)));
@@ -356,7 +372,8 @@ export class AssistantChatPanel {
     this.grow(); this.controls(); input.focus(); input.setSelectionRange(text.length, text.length);
   }
   private buildModelMenu() {
-    this.modelMenu.append(node('p', 'Chattmodell', 'assistant-menu-title'));
+    this.modelMenu.append(node('p', 'Chattmodell', 'assistant-menu-title'), this.advice.element);
+    this.modelMenu.addEventListener('beforetoggle', () => this.advice.update());
     for (const [backend, label, privacy] of assistantBackends) {
       const group = node('fieldset', '', 'assistant-model-group'); group.append(node('legend', label), node('p', privacy, 'muted'));
       for (const choice of assistantChatModels.filter(choice => choice.backend === backend)) {
@@ -396,7 +413,8 @@ export class AssistantChatPanel {
     this.viewStatus = !this.view ? undefined : succeeded ? '' : this.ownStatus(this.view);
   }
   update(view?: AssistantChatView) {
-    this.view = view; this.settings.update(view); this.files.update(view);
+    this.view = view; this.settings.update(view); this.files.update(view); this.library.update(view);
+    this.scope.hidden = !view?.organize;
     if (!view) { this.viewStatus = undefined; this.status.textContent = 'Chatten kräver en uppdaterad Tabai-server.'; this.empty.hidden = false; this.log.hidden = true; this.controls(); return; }
     const id = view.id;
     const changedConversation = id !== this.activeId;
@@ -406,7 +424,7 @@ export class AssistantChatPanel {
       this.messageNodes.clear(); this.logInner.replaceChildren(); this.log.scrollTop = this.scroll.get(id) || 0;
       this.announced = new Set(view.messages.filter(message => message.role === 'assistant' && message.status === 'complete').map(message => message.id));
     }
-    this.renderModel(view);
+    this.renderModel(view); this.advice.update();
     this.renderSearch(view);
     this.empty.querySelector('.assistant-chat-greeting')!.textContent = `${greeting()}! Vad vill du få gjort?`;
     this.context.replaceChildren();
@@ -419,8 +437,9 @@ export class AssistantChatPanel {
     // after a success, as soon as the view has one.
     const viewStatus = this.ownStatus(view);
     if (changedConversation || viewStatus !== this.viewStatus) { this.viewStatus = viewStatus; this.status.textContent = viewStatus; this.success = false; }
+    const jumping = view.focusRequestId !== this.focusRequest && view.messages.some(entry => entry.id === view.focusMessageId);
     this.renderConversations(view); this.renderWatchEntry(); this.renderMessages(view); this.renderReplyContext();
-    if (changedConversation) this.log.scrollTop = this.scroll.get(id) ?? this.log.scrollHeight;
+    if (changedConversation && !jumping) this.log.scrollTop = this.scroll.get(id) ?? this.log.scrollHeight;
     this.controls();
   }
   private renderConversations(view: AssistantChatView) {
@@ -435,11 +454,13 @@ export class AssistantChatPanel {
         if (await this.act('correct', { action: 'chat-select', conversationId: record.id })) { this.closeDrawerForChat(); if (await this.hooks.showChat()) this.focusComposer(); }
       }, 'assistant-conversation-select');
       select.append(node('span', record.title, 'assistant-conversation-title')); select.title = record.title;
+      if (record.pinned) { row.dataset.pinned = 'true'; select.append(node('span', 'Fäst', 'assistant-conversation-pinned')); }
       if (record.busy) select.append(node('span', 'Arbetar', 'assistant-conversation-busy'));
       if (record.id === this.activeId) select.setAttribute('aria-current', 'page');
       const more = iconButton('more', `Fler val för ”${record.title}”`, () => {}, 'assistant-conversation-more');
       const menu = node('div', '', 'assistant-menu assistant-conversation-menu');
       menu.append(button('Byt namn', async () => { const title = window.prompt('Samtalets namn', record.title)?.trim(); if (title) await this.act('correct', { action: 'chat-rename', conversationId: record.id, title: title.slice(0, 120) }); }, 'assistant-menu-item'));
+      if (view.organize) menu.append(button(record.pinned ? 'Lossa samtal' : 'Fäst samtal', () => void this.act('correct', { action: 'chat-pin', conversationId: record.id, pinned: String(!record.pinned) }), 'assistant-menu-item'));
       menu.append(button('Rensa meddelanden', async () => {
         if (!window.confirm(`Rensa meddelandena i ”${record.title}”? Bifogade filer i samtalet, även kvitton, tas också bort. Samtalet och sparade uppdrag behålls.`)) return;
         // An older host ignores the id and clears the selected conversation: select this one first there.
@@ -473,7 +494,14 @@ export class AssistantChatPanel {
       else if (message.text || message.status === 'pending') card.append(node('p', message.text || 'Väntar på svar…', 'assistant-chat-text'));
       if (message.webActivity) this.renderWebActivity(card, message.webActivity);
       for (const file of message.files ?? []) {
-        card.append(renderChatFile(file));
+        const row = renderChatFile(file);
+        if (view.library && message.role === 'user' && file.status === 'ready' && !file.source) {
+          row.append(button('Spara i biblioteket', async () => {
+            const ok = await this.act('correct', { action: 'chat-library-save', conversationId: view.id, fileId: file.id });
+            this.say(ok ? 'En egen kopia finns i dokumentbiblioteket under +.' : 'Kontrollera dokumentbiblioteket innan du försöker igen.', ok);
+          }, 'quiet'));
+        }
+        card.append(row);
         if (view.focusMessageId === message.id && view.focusAttachment?.id === file.id) card.append(node('p', `Sökträff i ${file.name}: ${view.focusAttachment.snippet}`, 'notice assistant-attachment-search-hit'));
       }
       if (message.status === 'failed' || message.status === 'interrupted') card.dataset.failed = 'true'; else delete card.dataset.failed;
@@ -486,7 +514,24 @@ export class AssistantChatPanel {
       if (message.compare) this.renderCompare(card, message.id, message.compare);
       if (message.module) this.renderModule(card, message.module);
       if (message.task) this.renderTask(card, message.task);
-      if (message.usage) card.append(node('p', `${message.usage.inputTokens.toLocaleString('sv-SE')} in / ${message.usage.outputTokens.toLocaleString('sv-SE')} ut token${message.usage.costEur === undefined ? '' : ` · ${euros(message.usage.costEur)}`}`, 'muted assistant-chat-usage'));
+      if (message.usage || message.elapsedMs !== undefined) {
+        const details = [];
+        if (message.elapsedMs !== undefined) details.push(`${message.task ? 'Tid' : 'Svarstid'} ${assistantElapsed(message.elapsedMs)}`);
+        if (message.usage) details.push(`${message.usage.inputTokens.toLocaleString('sv-SE')} in / ${message.usage.outputTokens.toLocaleString('sv-SE')} ut token`);
+        details.push(message.usage?.costEur === undefined ? 'Kostnad saknas' : euros(message.usage.costEur));
+        card.append(node('p', details.join(' · '), 'muted assistant-chat-usage'));
+      }
+      if (view.organize && assistantBranchMessage(message)) {
+        const branch = button('Förgrena här', async () => {
+          if (!await this.hooks.beforeNavigate()) return;
+          if (await this.act('correct', { action: 'chat-branch', conversationId: view.id, messageId: message.id })) {
+            this.say('Du är i en ny gren. Bara chattens text följer med. Inga åtgärder har körts.', true);
+            this.focusComposer();
+          }
+        }, 'quiet assistant-chat-branch');
+        branch.title = 'Starta ett nytt samtal med texten till och med detta meddelande. Bilagor, ärenden och godkännanden följer inte med.';
+        card.append(branch);
+      }
       if (message.role === 'assistant' && message.status === 'complete' && !this.announced.has(message.id)) { this.announced.add(message.id); this.announcer.textContent = `Nytt svar från ${author}.`; }
     }
     // A module card moves down when its dialogue grows, so existing nodes follow the data's order.
@@ -503,7 +548,7 @@ export class AssistantChatPanel {
     const search = view.search, typed = this.search.input.value.trim();
     this.searchResults.hidden = !typed;
     this.conversations.hidden = !!typed;
-    if (!search || search.query !== typed || !typed) return;
+    if (!search || search.query !== typed || !typed || this.chatOnly.checked !== (search.scope === 'chat')) return;
     const key = JSON.stringify(search); if (key === this.searchKey) return; this.searchKey = key;
     this.searchResults.replaceChildren(node('h3', `${search.results.length} lokala träffar`), node('p', 'Sökningen läser sparade uppgifter på datorn. Ingen modell eller molntjänst används.', 'muted'));
     if (!search.results.length) this.searchResults.append(node('p', search.nextOffset === undefined && !search.warnings.length ? 'Inga sparade uppgifter matchar sökningen.' : 'Inga träffar i den genomgångna delen.', 'muted'));
@@ -520,7 +565,7 @@ export class AssistantChatPanel {
       this.searchResults.append(open);
     }
     for (const warning of search.warnings) this.searchResults.append(node('p', warning, 'notice'));
-    if (search.nextOffset !== undefined) this.searchResults.append(button('Sök vidare i fler sparade källor', () => void this.act('correct', { action: 'assistant-search', query: search.query, offset: String(search.nextOffset) }), 'quiet'));
+    if (search.nextOffset !== undefined) this.searchResults.append(button(search.scope === 'chat' ? 'Sök vidare i fler samtal' : 'Sök vidare i fler sparade källor', () => void this.act('correct', { action: 'assistant-search', query: search.query, offset: String(search.nextOffset), ...(search.scope ? { scope: search.scope } : {}) }), 'quiet'));
   }
   private renderSavedList(target: HTMLElement, list: NonNullable<AssistantChatMessage['lists']>[number]) {
     const root = node('section', '', 'assistant-saved-list'); root.dataset.savedList = list.kind;
@@ -586,6 +631,7 @@ export class AssistantChatPanel {
       const actions = node('div', '', 'assistant-actions');
       // A web step is the user's own purchase or submission, and a watch runs on its own: the buttons say so.
       actions.append(button(routine ?? (web || watch ? 'Godkänn' : 'Godkänn ändringen'), () => void this.act('correct', { action: 'chat-confirm', cardId: proposal.id }), 'primary'), button(web ? 'Avböj' : watch || routine ? 'Avvisa' : 'Avvisa förslaget', () => void this.act('correct', { action: 'chat-dismiss', cardId: proposal.id })));
+      if (watch) actions.append(button('Provkör', async () => { if (await this.act('correct', { action: 'watch-trial', cardId: proposal.id, model: this.view?.watchModel ?? '' })) this.openWatches(); }));
       if (web) actions.append(button('Visa sidan', () => void this.act('correct', { action: 'chat-web-show', cardId: proposal.id })));
       card.append(actions);
     } else if (web && proposal.status !== 'dismissed') {

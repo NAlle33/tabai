@@ -129,3 +129,5 @@ export class AssistantProfileStore {
   }
   async clear(): Promise<void> { await this.write({ version: 1 }); }
 }
+
+export { stateSchema as profileStateSchema };

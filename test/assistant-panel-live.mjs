@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { assistantCasesFixtureCommand, assistantCasesFixtureView } from './assistant-cases-panel-live.mjs';
 import { capturePanelShots, chatFixture, chatFixtureCommand, chatFixturePreview } from './assistant-chat-panel-live.mjs';
 import { assistantMailMethodsFixtureCommand, assistantMailMethodsPanelChecks } from './assistant-mail-methods-panel-live.mjs';
+import { assistantMailCheckFixtureCommand } from './assistant-mail-check-live.mjs';
 
 // A private JSONL fixture exercises the panel transport without opening a mailbox.
 // All accounts, source text and send receipts below are explicitly test evidence.
@@ -21,11 +22,15 @@ function fixtureView(workspace) {
     assistant.items = workspace.items.slice(offset, offset + 10);
     assistant.itemPage = { offset, total, ...(offset + 10 < total ? { nextOffset: offset + 10 } : {}) };
   }
+  if (workspace.mailRows) assistant.mailRows = workspace.items.map(({ id, revision, accountId, kind, title, sender, status, priority, draft }) => ({
+    id, revision, accountId, kind, title, sender, status, priority, ...(draft === undefined ? {} : { draft: '' }),
+  }));
   // Older module views have no localRuntime; the panel must render both shapes.
   return { title: 'Isolerad testassistent', description: 'Testar panelen utan riktiga konton.', startLabel: 'Starta', fields: [], assistant: assistantCasesFixtureView(workspace, assistant), ...(fixtureLocal ? { localRuntime: fixtureLocal } : {}), chat: chatFixture(workspace) };
 }
 
 async function runFixture(file) {
+  const {dailyView,emptyDaily}=await import('../dist/assistant-daily.mjs');
   const { createInterface } = await import('node:readline');
   let workspace = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : assistantFixtureWorkspace();
   const commands = [];
@@ -46,7 +51,9 @@ async function runFixture(file) {
       const view = fixtureView(workspace); view.chat.preview = chatFixturePreview(workspace, input);
       writeFileSync(file, JSON.stringify(workspace), { mode: 0o600 }); return view;
     }
+    if (operation === 'status' && input.mailItemId) return { title: 'Isolerad testassistent', description: '', startLabel: 'Starta', fields: [], assistantMailItem: workspace.items.find(item => item.id === input.mailItemId) };
     if (operation === 'status') return fixtureView(workspace);
+    if (assistantMailCheckFixtureCommand(workspace, operation, input)) { workspace.revision++; writeFileSync(file, JSON.stringify(workspace), { mode: 0o600 }); return fixtureView(workspace); }
     try {
       if (assistantMailMethodsFixtureCommand(workspace, operation, input)) { workspace.revision++; writeFileSync(file, JSON.stringify(workspace), { mode: 0o600 }); return fixtureView(workspace); }
     } catch (error) {
@@ -56,6 +63,17 @@ async function runFixture(file) {
     const caseResult = assistantCasesFixtureCommand(workspace, operation, input);
     if (caseResult !== false) { workspace.revision++; writeFileSync(file, JSON.stringify(workspace), { mode: 0o600 }); return { ...fixtureView(workspace), ...caseResult }; }
     if (operation === 'history') {
+      if (input.action === 'fixture-daily') {
+        if (input.enabled==='true') {
+          const source=assistantFixtureItem('daily-mail');
+          source.title='Utvald offert'; source.sources[0].quote='Jag skickar offerten på fredag.';
+          workspace.items.splice(workspace.itemPage?.offset ?? 0, 0, source);
+          workspace.daily=dailyView(workspace,emptyDaily(),[],[],new Date());
+        } else {
+          delete workspace.daily; workspace.items=workspace.items.filter(item=>item.id!=='daily-mail');
+        }
+        workspace.revision++; writeFileSync(file,JSON.stringify(workspace),{mode:0o600});
+      }
       if (input.action === 'fixture-state') return { ...fixtureView(workspace), description: JSON.stringify({ feedbackEvents: workspace.feedbackEvents, openedWork: workspace.openedWork, openedHelp: workspace.openedHelp, resumes: workspace.resumes ?? [], quickTasks: workspace.quickTasks ?? [], lookups: workspace.lookups ?? [], reopens: workspace.reopens ?? [], bulk: workspace.bulk ?? [], previewReads: workspace.fixtureChat?.previewReads ?? 0, sends: workspace.sends ?? [], opens: workspace.opens ?? [], resolves: workspace.resolves ?? [], mailMethodRequests: workspace.fixtureMailMethods?.requests ?? [] }) };
       // The held answers waiting for a release, and the upload actions that reached the host for one
       // file: kept apart from fixture-state, so the 4000 characters a view's description may hold suffice.
@@ -130,7 +148,10 @@ async function runFixture(file) {
         // Every send that reaches the host is recorded before any check, so a second one is counted even when refused.
         if (input.action === 'send') (workspace.sends ||= []).push({ itemId: input.itemId, body: input.body, revision: Number(input.revision), ...(input.sender ? { sender: input.sender } : {}) });
         const item = workspace.items.find(item => item.id === input.itemId); assert.ok(item); assert.equal(Number(input.revision), item.revision);
-        if (input.action === 'draft') { if (input.body === 'Simulerat lagringsfel' || failDrafts) throw new Error('Isolerat lagringsfel'); item.draft = input.body; }
+        if (input.action === 'draft') { if (input.body === 'Simulerat lagringsfel' || failDrafts) throw new Error('Isolerat lagringsfel');
+          if (workspace.daily) { item.originalDraft ??= item.draft; item.draftEdited = true; }
+          item.draft = input.body;
+        }
         if (input.action === 'feedback') {
           assert.ok(['no-reply', 'prioritize-sender', 'shorter'].includes(input.kind));
           workspace.feedbackEvents.push({ itemId: item.id, kind: input.kind });
@@ -600,8 +621,8 @@ export async function assistantPanelChecks({ ui, rpc, panelSession, until, check
   await command('history', { action: 'fixture-opened', count: '3' }); await refresh();
   await until(() => ui(`document.querySelector('${card} .assistant-mail-status-text').textContent==='Kontrollen är delvis klar. · 3 mejl du öppnat men inte svarat på'`), 'the check summary counts opened mail without a reply');
   const openedLine = await ui(`({live:document.querySelector('${card} .assistant-mail-status-sentence').textContent,buttons:document.querySelectorAll('${card} .assistant-mail-status-actions button').length})`);
-  check('the check summary names opened mail still without a reply in the same short line, with no new buttons', () => {
-    assert.match(openedLine.live, / · 3 mejl du öppnat men inte svarat på$/); assert.equal(openedLine.buttons, 1);
+  check('the check summary names opened mail still without a reply and offers continuation', () => {
+    assert.match(openedLine.live, / · 3 mejl du öppnat men inte svarat på$/); assert.equal(openedLine.buttons, 2);
   });
   await command('history', { action: 'fixture-opened', count: '0' }); await refresh();
   await until(() => ui(`document.querySelector('${card} .assistant-mail-status-text').textContent==='Kontrollen är delvis klar.'`), 'without such mail the line is unchanged');
@@ -802,7 +823,7 @@ export async function assistantPanelChecks({ ui, rpc, panelSession, until, check
   check('a reply card has one sentence, the reply once with Till above it, Skicka svaret, then Inget svar behövs and Påminn mig', () => {
     assert.deepEqual(replyCard, { sentence: 'Tabai har skrivit ett svar. Läs, ändra om du vill och skicka.', main: [['send', 'Skicka svaret']], primary: 1, small: ['no-reply', 'remind'], menu: ['original', 'evidence', 'lookup', 'chat', 'shorter', 'prioritize-sender'], done: 0 });
     assert.deepEqual(compose, { to: 'Till: mottagare@example.test', first: true, described: true, label: 'Ditt svar', editors: 1, review: 0, text: false, preview: 0 });
-    assert.deepEqual(remindChoices, [['snooze-tomorrow', 'I morgon'], ['snooze-next-week', 'Nästa vecka']]);
+    assert.deepEqual(remindChoices, [['snooze-tomorrow', 'I morgon'], ['snooze-next-week', 'Nästa vecka'], ['snooze-custom', 'Påminn vid vald tid']]);
   });
   check('⋯ on a mail holds Öppna originalet, Visa vad Tabai läste, Kolla upp avsändaren, Chatta om detta and Lär Tabai, with focus on the first', () => assert.deepEqual(menuSections, { titles: ['Lär Tabai'], focus: 'original' }));
   await ui(`document.querySelector('${detail} .assistant-mail-detail-bar .assistant-mail-menu').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))`);
@@ -853,6 +874,17 @@ export async function assistantPanelChecks({ ui, rpc, panelSession, until, check
   await until(() => ui(`document.querySelector('${card} [data-item-id="fixture-reply"] .assistant-draft-status').textContent.includes('kunde inte sparas')`), 'failed save feedback'); await refresh();
   assert.equal(await ui(`document.querySelector('${card} [data-item-id="fixture-reply"] ${draft}').value`), 'Simulerat lagringsfel');
   check('failed draft saves preserve input and display an honest error', () => {});
+  // The host accepts a second editor's draft before this panel's next save.
+  await command('correct', { action: 'draft', itemId: 'fixture-reply', revision: String((await item('fixture-reply')).revision), body: 'Sparat i det andra fönstret' });
+  await refresh();
+  await until(() => ui(`document.querySelector('${detail} .assistant-draft-status')?.textContent.includes('annat håll')`), 'the second editor changed this draft');
+  await type('[data-item-id="fixture-reply"] '+draft, 'Båda texterna behövs');
+  await ui(`document.querySelector('${card} .assistant-back').click()`);
+  assert.equal((await item('fixture-reply')).draft, 'Sparat i det andra fönstret', 'leaving the page cannot overwrite another draft');
+  assert.equal(await ui(`document.querySelector('${detail} ${draft}').value`), 'Båda texterna behövs');
+  await ui(`[...document.querySelectorAll('${detail} button')].find(button => button.textContent==='Ersätt med min text').click()`);
+  await until(async () => (await item('fixture-reply')).draft === 'Båda texterna behövs', 'explicit conflict resolution');
+  check('a dirty editor cannot silently overwrite a newer draft after a poll', () => {});
   await type('[data-item-id="fixture-reply"] '+draft, 'Exakt godkänt testsvar');
   await until(async () => (await command('status')).result.assistant.items[0].draft === 'Exakt godkänt testsvar', 'corrected draft saved');
   // The reply is shown once; Skicka svaret asks "Skicka till …?" in the card and only its Skicka sends.
@@ -1208,6 +1240,25 @@ export async function assistantPanelChecks({ ui, rpc, panelSession, until, check
     if (artifactDir) { const shot = await rpc('Page.captureScreenshot',{format:'png'},panelSession); writeFileSync(join(artifactDir,`assistant-${width}.png`),Buffer.from(shot.data,'base64')); }
   }
   check('assistant chat controls and settings entry fit 375, 768 and 1440 pixel panel viewports', () => {});
+  // Exercise the new contract as well as the older assistant view used above.
+  await command('history',{ action:'fixture-daily', enabled:'true' }); await refresh();
+  await until(() => ui(`!!document.querySelector('${card} .assistant-daily:not([hidden]) .daily-lead')`), 'daily landing on a new urgent message');
+  await rpc('Emulation.setDeviceMetricsOverride',{width:375,height:812,deviceScaleFactor:1,mobile:false},panelSession);
+  const dailyShape=await ui(`(()=>{const root=document.querySelector('${card} .assistant-daily');return {pledge:root.textContent.includes('Jag skickar offerten på fredag.'),rules:root.textContent.includes('Automatiseringsregler'),overflow:root.scrollWidth>root.clientWidth}})()`);
+  check('daily landing shows the source promise and rules at 375px',()=>assert.deepEqual(dailyShape,{pledge:true,rules:true,overflow:false}));
+  await ui(`[...document.querySelectorAll('${card} .assistant-daily .daily-link')].find(row=>row.textContent==='Utvald offert').click()`);
+  await until(()=>ui(`document.querySelector('${detail}').dataset.itemId==='daily-mail'`),'daily row opens the source message');
+  await type('[data-item-id="daily-mail"] [name="body"]','Min redigering');
+  await until(()=>ui(`document.querySelector('${detail} .assistant-draft-diff ins')?.textContent==='Min redigering' && !!document.querySelector('${detail} [data-mail-action="summary"]')`),'draft comparison and thread summary');
+  await ui(`document.querySelector('${detail} .assistant-mail-remind').click()`);
+  await until(()=>ui(`document.querySelector('${remindMenu}').matches(':popover-open')`),'custom reminder menu');
+  await ui(`(()=>{const menu=document.querySelector('${remindMenu}');menu.querySelector('input[type=datetime-local]').value='2099-01-08T11:15';menu.querySelector('[data-mail-action="snooze-custom"]').click()})()`);
+  await until(async()=> (await item('daily-mail'))?.snoozedUntil==='2099-01-08T10:15:00.000Z','custom reminder follows the saved time zone');
+  check('the source link, original draft comparison and a custom reminder work together',()=>{});
+  await command('history',{action:'fixture-daily',enabled:'false'}); await refresh();
+  await toChat();
+  await rpc('Emulation.setDeviceMetricsOverride',{...viewport,deviceScaleFactor:1,mobile:false},panelSession);
+
 }
 
 if (process.argv[2] === '--fixture') await runFixture(process.argv[3]);

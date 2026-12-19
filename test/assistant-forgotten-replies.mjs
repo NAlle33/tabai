@@ -77,13 +77,14 @@ try {
     { id: 'FMfcgzANCIENT0005', legacy: 'ee05', subject: 'Gammalt', at: now - 30 * DAY, unread: false, messages: [{ id: 'x1', from: 'gammal@example.test', body: 'Ett gammalt mejl.' }] },
   ];
   /** One check run: the host's executor dispatching a scripted model's tool calls against the fixture mailbox. */
-  const check = (threads = mailbox(), { reviews = [], resumedFrom, rows, lookbackDays = 7 } = {}) => {
+  const check = (threads = mailbox(), { reviews = [], resumedFrom, rows, lookbackDays = 7, mailOpens, recordOpen } = {}) => {
     const executor = new AssistantExecutor(resolve('.'), dir), browser = new AssistantBrowser(dir, dir), saved = { checkpoints: [], finish: undefined, updates: [] };
     const box = attachFixtureMailbox(browser, account, threads, rows ? { rows } : {});
     const stamp = new Date(now).toISOString();
     const context = { run: { id: 'fixture-run', task: 'check-mail', label: 'Kolla mejl', status: 'running', message: '', summary: '', startedAt: stamp, updatedAt: stamp, scanStartedAt: stamp, coverage: [{ accountId: account.id, status: 'pending', message: '' }], checkpoints: [], ...(resumedFrom ? { resumedFrom } : {}) },
       settings: { accounts: [account], lookbackDays, followupDays: 7, timezone: 'Europe/Stockholm', tone: 'Saklig', autoAcknowledgements: false, acknowledgementRecipients: [], acknowledgementBody: '' },
-      lastChecks: { [`check-mail:${account.id}`]: new Date(now - DAY).toISOString() }, items: [], answers: [], reviews };
+      lastChecks: { [`check-mail:${account.id}`]: new Date(now - DAY).toISOString() }, items: [], answers: [], reviews, mailOpens };
+    browser.recordMailOpen = recordOpen;
     const callbacks = { checkpoint: async (entry, result, review) => { saved.checkpoints.push({ entry, findings: result.findings, review }); }, finish: async result => { saved.finish = result; },
       update: async (message, coverage) => { saved.updates.push(coverage); }, activity: async () => {}, question: async () => {}, help: async () => {},
       sendIntent: async () => { throw new Error('the fixture never sends'); }, sent: async () => { throw new Error('the fixture never sends'); }, exit: async () => {} };
@@ -113,6 +114,45 @@ try {
     const empty = await navigation.call('browser_read', { tabId: navigation.box.tabId });
     assert.equal(empty.view, 'empty'); assert.deepEqual(empty.areas, ['sent']);
     await navigation.close();
+  }
+
+  {
+    const threads = mailbox(), actions = [];
+    threads[0].unread = true;
+    const driven = check(threads, {
+      rows: (native, thread) => thread.legacy === 'ee05' ? { ...native, at: undefined } : native,
+      recordOpen: async entry => { assert.equal(threads[0].unread, true, 'record opening before the provider changes the read marker'); actions.push(entry); },
+    });
+    const args = { accountId: account.id };
+    assert.equal((await driven.call('workflow_context')).mailQueue, true);
+    const first = await driven.call('browser_next_mail', args);
+    assert.equal(first.status, 'thread');
+    assert.ok(first.areas.includes('sent'));
+    assert.equal((await driven.call('browser_next_mail', args)).observationId, first.observationId, 'a retried request returns the same evidence without reopening the mail');
+    await driven.save(first, 'already-replied');
+    const incoming = await driven.call('browser_next_mail', args);
+    assert.equal(incoming.status, 'thread');
+    assert.ok(incoming.areas.includes('inbox'));
+    assert.equal(incoming.messageId, 'gmail:message:f1');
+    assert.equal(actions[0].version, incoming.messageId);
+    await driven.save(incoming, 'no-action');
+    let step = await driven.call('browser_next_mail', args);
+    for (let count = 0; count < 5 && step.status === 'thread'; count++) {
+      await driven.save(step, step.latestSender === owner ? 'already-replied' : 'no-action');
+      step = await driven.call('browser_next_mail', args);
+    }
+    assert.equal(step.status, 'done');
+    assert.equal(step.coverage.status, 'checked');
+    await driven.finish();
+    assert.equal(driven.saved.finish.coverage[0].mail.undated, 1);
+    await driven.close();
+
+    const revisited = check(threads, { mailOpens: actions });
+    await revisited.inbox();
+    const read = await revisited.open(revisited.thread('FMfcgzFRESHREAD01'));
+    await revisited.save(read, 'needs-action', [revisited.reply(read, revisited.thread('FMfcgzFRESHREAD01'), 'Kan vi flytta mötet till torsdag?')]);
+    assert.equal(revisited.saved.checkpoints[0].review.opened, false, 'a persisted assistant opening cannot be attributed to the user on a later check');
+    await revisited.close();
   }
 
   // First check: every mail inside lookbackDays without an outcome must get one, opened or not.
@@ -276,7 +316,16 @@ try {
     await busy.finish();
     assert.equal(busy.saved.finish.coverage[0].status, 'partial');
     assert.match(busy.saved.finish.coverage[0].message, /5 äldre mejl hann inte kontrolleras\./);
+    assert.equal(busy.saved.finish.coverage[0].mail.limitReached, true);
+    const earlier = busy.saved.checkpoints.map(entry => entry.review.review);
     await busy.close();
+    const fresh = check(crowded, { reviews: earlier });
+    fresh.context.run.scanStartedAt = new Date(Date.parse(earlier.at(-1).reviewedAt) + 1).toISOString();
+    await fresh.call('workflow_context'); await fresh.call('browser_open', { accountId: account.id });
+    const rest = await fresh.call('browser_read', { tabId: fresh.box.tabId });
+    assert.equal(rest.inbox.remaining, 5);
+    assert.equal(rest.inbox.open.length, 5, 'a new check can reach all five remaining threads');
+    await fresh.close();
   }
 
   // The controller keeps reviews across checks and counts opened mail still without a reply.

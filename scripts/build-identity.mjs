@@ -14,7 +14,8 @@ export function buildInputs(root) {
   };
   for (const directory of ["src", "shared", "extension/src", "scripts", "extension/assets", "extension/icons"]) visit(directory);
   files.push("build.mjs", "package.json", "package-lock.json", "extension/manifest.json", "tsconfig.json",
-    "extension/popup.html", "extension/offscreen.html", "extension/sidepanel.html", "extension/sidepanel.css");
+    "extension/popup.html", "extension/offscreen.html", "extension/sidepanel.html", "extension/sidepanel.css",
+    "extension/assistant-daily.css", "extension/assistant-chat-library.css", "extension/assistant-watches.css", "extension/workflow.css");
   return files.map(file => relative(root, join(root, file)).replaceAll("\\", "/")).sort();
 }
 

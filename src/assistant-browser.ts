@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { isRetryable } from "../shared/protocol";
-import { ASSISTANT_PROVIDER_ORIGINS, assistantResultSchema, type AssistantAccount, type AssistantResult, type AssistantSendApproval, type AssistantTask, type AssistantResolution, type AssistantItem, type AssistantReview, type AssistantHelp } from "../shared/assistant";
+import { ASSISTANT_PROVIDER_ORIGINS, assistantResultSchema, type AssistantAccount, type AssistantResult, type AssistantSendApproval, type AssistantTask, type AssistantResolution, type AssistantItem, type AssistantReview, type AssistantHelp, type AssistantMailOpen } from "../shared/assistant";
 import { assistantZohoFoldersScript, type AssistantMailFolder } from './assistant-zoho-folders';
 import { assistantParseGmailPrint, assistantThreadText } from './assistant-gmail-print';
 import { AssistantZohoApi } from './assistant-zoho-api';
@@ -169,8 +169,9 @@ export function assistantOwnLatest(observation: AssistantObservation | undefined
   return !!observation && observation.historyComplete === true && !observation.truncated && observation.chronological === true
     && observation.latestSender?.toLowerCase() === account.email.toLowerCase();
 }
-export function validateAssistantCoverageDepth(task: AssistantTask, proofs: AssistantReadingProof[]): void {
-  if (assistantMissingCoverageAreas(task, proofs).length) throw new Error("Kontot är bara delvis kontrollerat: läs relevanta hela trådar/händelser eller verifiera en uttryckligen tom sökning i Inkorg, Skickat och uppdragets kalender. En mapplista räcker inte för checked.");
+export function validateAssistantCoverageDepth(task: AssistantTask, proofs: AssistantReadingProof[], coveredInbox = false): void {
+  if (assistantMissingCoverageAreas(task, proofs).some(area => area !== 'inbox' || !coveredInbox))
+    throw new Error("Kontot är bara delvis kontrollerat: läs relevanta hela trådar/händelser eller verifiera en uttryckligen tom sökning i Inkorg, Skickat och uppdragets kalender. En mapplista räcker inte för checked.");
 }
 
 export function validateAssistantResolutions(resolutions: AssistantResolution[], items: AssistantItem[], accounts: AssistantAccount[], observations: Map<string, AssistantObservation>): void {
@@ -761,7 +762,14 @@ export class AssistantBrowser {
   private shownThreads = new Map<number, string>();
   private dispatchStarted = false;
   private lastTabId?: number;
+  recordMailOpen?: (entry: AssistantMailOpen) => Promise<void>;
   constructor(private root: string, private dataDir: string, private approval?: AssistantSendApproval, private approvedMessageId?: string, private windowId?: number) {}
+
+  private async recordRowOpening(account: AssistantAccount, row: AssistantSeenRow | undefined) {
+    // Record before dispatch: an unconfirmed click can still change the provider's read marker.
+    if (row && row.firstUnread !== false && this.recordMailOpen)
+      await this.recordMailOpen({ accountId: account.id, key: row.key, version: row.version, at: new Date().toISOString() });
+  }
 
   private async connect(): Promise<void> {
     if (this.closed) throw new Error("Assistentens webbläsarsession har avslutats.");
@@ -941,7 +949,7 @@ export class AssistantBrowser {
     }
     return { account, url };
   }
-  async open(account: AssistantAccount, suppliedUrl?: string, options: { lookbackDays?: number } = {}): Promise<unknown> {
+  async open(account: AssistantAccount, suppliedUrl?: string, options: { lookbackDays?: number } = {}): Promise<Record<string, unknown>> {
     if (this.approval && (account.id !== this.approval.account.id || account.email !== this.approval.account.email)) throw new Error("Godkännandet gäller ett annat konto.");
     if (options.lookbackDays !== undefined && !suppliedUrl && !this.approval && this.zoho.available(account)) {
       // Any API failure leaves the ordinary web route to read and report the account.
@@ -971,7 +979,14 @@ export class AssistantBrowser {
         await this.owned(tabId);
         await this.script(tabId, assistantZohoFoldersScript, ['arm'], 'isolated');
       }
-      this.rowClicks.delete(tabId); await this.goTo(tabId, account, url);
+      this.rowClicks.delete(tabId);
+      const threadId = assistantThreadId(account.provider, url);
+      if (threadId && this.recordMailOpen) {
+        await this.owned(tabId);
+        const row = [...(this.inboxRows.get(account.id)?.values() ?? [])].find(item => item.key === threadId || this.rowThreads.get(`${account.id}\0${item.key}`) === threadId);
+        await this.recordRowOpening(account, row);
+      }
+      await this.goTo(tabId, account, url);
     }
     try {
       await this.settleApprovedAddress(tabId);
@@ -1090,7 +1105,17 @@ export class AssistantBrowser {
     if (!candidate?.selector) return undefined;
     return (await this.call('resolve_target', { tabId, target: { selector: candidate.selector, frameId: 0 } })).ref;
   }
-  async read(tabId: number): Promise<Record<string, unknown>> {
+  async readOpenedMail(tabId: number, matches: (read: Record<string, unknown>) => boolean, active: () => boolean): Promise<Record<string, unknown> | undefined> {
+    try {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (!active()) throw new Error('Mejlkontrollen har stoppats.');
+        const read: Record<string, unknown> = { tabId, ...await this.read(tabId, true) };
+        if (read.view === 'detail' && matches(read)) return read;
+        if (attempt < 3) await delay(250);
+      }
+    } finally { this.rowClicks.delete(tabId); }
+  }
+  async read(tabId: number, retainClick = false): Promise<Record<string, unknown>> {
     const initial = await this.owned(tabId, false);
     this.lastTabId = tabId;
     if (!this.warmedTabs.has(tabId)) {
@@ -1151,14 +1176,16 @@ export class AssistantBrowser {
       for (const [id, observation] of this.observations) if (observation.accountId === account.id && observation.sourceId === replacesThread && (observation.historyComplete === false || observation.truncated)) this.observations.delete(id);
     }
     const click = this.rowClicks.get(tabId);
-    this.rowClicks.delete(tabId);
     // A split view keeps the earlier detail beside the list, so a click that has not taken
     // effect still shows a detail. A Gmail row's key is its thread, so it binds only when the
     // detail shows that thread; a detail that changed to another thread is not the row's. A row
     // known only by its text binds once the detail has changed since the click, or when the
     // detail is the row's own thread. A row left unbound is read again, never closed.
     const threadKey = account.provider === "gmail" && click?.key.startsWith("gmail:");
-    if (click?.accountId === account.id && metadata.view === "detail" && sourceId && (sourceId === click.key || !threadKey && sourceId !== click.before)) this.rowThreads.set(`${account.id}\0${click.key}`, sourceId);
+    if (click?.accountId === account.id && metadata.view === "detail" && sourceId && (sourceId === click.key || !threadKey && sourceId !== click.before)) {
+      this.rowThreads.set(`${account.id}\0${click.key}`, sourceId);
+      this.rowClicks.delete(tabId);
+    } else if (!retainClick) this.rowClicks.delete(tabId);
     this.shownThreads.set(tabId, metadata.view === "detail" ? sourceId : "");
     const inboxRows = (metadata.areas.includes("inbox") || folder?.kind === 'custom') && (account.provider !== 'zoho' || !!folder)
       ? this.seeRows(account, tabId, Array.isArray(metadata.rows) ? metadata.rows : [], metadata.view, folder?.url, metadata.inboxSearchScoped !== true) : undefined;
@@ -1451,6 +1478,7 @@ export class AssistantBrowser {
     if (name === "browser_click") {
       // A click on a native inbox row binds that row to the thread the next read shows.
       const rowKey = element?.row ? this.rowRefs.get(args.tabId)?.get(args.ref) : undefined;
+      if (rowKey) await this.recordRowOpening(account, this.inboxRows.get(account.id)?.get(rowKey));
       if (rowKey) this.rowClicks.set(args.tabId, { accountId: account.id, key: rowKey, before: this.shownThreads.get(args.tabId) ?? "" }); else this.rowClicks.delete(args.tabId);
       const result = await this.call('computer', { ...bound, action: 'left_click' });
       if (account.provider === 'zoho' && element?.row) {

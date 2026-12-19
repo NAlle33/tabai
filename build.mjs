@@ -87,6 +87,8 @@ const configs = [
   nodeConfig("src/assistant-worker.ts", "dist/assistant-worker.mjs", true, true),
   nodeConfig('src/assistant-berget-runner.ts', 'dist/assistant-berget-runner.mjs', true, true),
   nodeConfig("src/assistant-local-runner.ts", "dist/assistant-local-runner.mjs", true, true),
+  ...["assistant-backup", "assistant-backup-cli", "assistant-daily", "assistant-daily-language"].map(name => nodeConfig("src/" + name + ".ts", "dist/" + name + ".mjs", true)),
+  nodeConfig("shared/assistant-daily.ts", "dist/assistant-daily-schema.mjs", true),
   nodeConfig("src/assistant-controller.ts", "dist/assistant-controller.mjs", true),
   nodeConfig('src/assistant-chat.ts', 'dist/assistant-chat.mjs', true),
   nodeConfig('src/assistant-file-reader.ts', 'dist/assistant-file-reader.mjs', true),

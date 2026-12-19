@@ -129,7 +129,8 @@ function render(module: PersonalModule) {
       }, module.id, () => activateModuleHost(module.id),
       // An approval card's image is a read of its own, never an action: it does not block the card's buttons.
       async (fileId, offset) => (await request({ action: 'module', moduleId: module.id, operation: 'status', input: { chatPreview: fileId, previewOffset: String(offset) } }) as ModuleView).chat?.preview,
-      (operation, input) => quietly(module.id, operation, input));
+      (operation, input) => quietly(module.id, operation, input),
+      async mailItemId => (await request({ action: 'module', moduleId: module.id, operation: 'status', input: { mailItemId } }) as ModuleView).assistantMailItem);
       root.prepend(card.element);
     }
     card.view = view;

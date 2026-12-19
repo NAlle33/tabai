@@ -4,9 +4,9 @@ import { assistantSearchViewSchema } from './assistant-search';
 import { assistantAgentConfig, assistantAgentDefaults, assistantClaudeModelIds, assistantClaudeModelInfo, assistantCodexSettingsSchema, assistantLocalModelIds, assistantStoredLocalModelIdSchema, assistantLocalModelInfo, type AssistantAgentConfig, type AssistantAgentSettings } from './assistant-diagnostics';
 import { assistantBergetDefaults, assistantBergetModelIds, assistantBergetModelInfo, assistantBergetStatusSchema } from './assistant-berget';
 import { assistantChatIntentSchema, assistantMemorySchema, assistantConnectionSchema, assistantBudgetViewSchema, assistantProfileSchema, assistantWatchViewSchema } from './assistant-services';
-import { assistantRoutineViewSchema } from './assistant-services';
+import { assistantRoutineViewSchema, assistantWatchQuietSchema, assistantWatchTrialSchema } from './assistant-services';
 import { assistantWebApprovalSchema } from './assistant-web';
-import { assistantApprovalImageSchema, assistantFileSchema, ASSISTANT_FILES_PER_MESSAGE } from './assistant-files';
+import { assistantApprovalImageSchema, assistantDocumentSchema, assistantFileSchema, ASSISTANT_FILES_PER_MESSAGE, ASSISTANT_LIBRARY_SIZE } from './assistant-files';
 import { assistantInboxCountsSchema } from './assistant';
 
 export const assistantChatTaskSchema = z.enum(['check-mail', 'follow-ups', 'prepare-meeting', 'my-day', 'custom']);
@@ -143,9 +143,13 @@ export const assistantChatMessageSchema = z.object({
   lists: z.array(assistantSavedListSchema).max(2).optional(),
   /** Persisted before any dispatch that may change external state. Missing metadata is unknown. */
   continuation: z.object({ userId: uuidSchema, effect: z.enum(['none', 'possible']), from: uuidSchema.optional() }).strict().optional(),
+  elapsedMs: z.number().int().nonnegative().optional(),
   usage: z.object({ inputTokens: z.number().int().nonnegative(), outputTokens: z.number().int().nonnegative(), costEur: z.number().nonnegative().optional() }).strict().optional(),
 }).strict();
 export type AssistantChatMessage = z.infer<typeof assistantChatMessageSchema>;
+/** Only text from ordinary user and assistant messages can start or enter a branch. */
+export const assistantBranchMessage = (entry: AssistantChatMessage) => entry.role !== 'system' &&
+  !entry.moduleDialogue && !entry.module && !entry.card && !entry.task && entry.status !== 'pending';
 /** The heading older messages used for web activity in their text. */
 export const ASSISTANT_WEB_ACTIVITY_HEADING = 'Webbaktivitet:';
 /** Bounds the registered lines to what a message may carry. */
@@ -163,10 +167,18 @@ export const assistantChatViewSchema = z.object({
   model: assistantChatModelSchema, berget: assistantBergetStatusSchema,
   unavailable: z.string().max(500).optional(),
   fileDrafts: z.array(assistantFileSchema).max(ASSISTANT_FILES_PER_MESSAGE).optional(), fileError: z.string().max(500).optional(),
+  library: z.array(assistantFileSchema.omit({ preview: true })).max(ASSISTANT_LIBRARY_SIZE).optional(),
+  document: assistantDocumentSchema.optional(),
+  organize: z.literal(true).optional(),
+  modelTotals: z.array(z.object({
+    model: z.string().max(200), kind: z.enum(['chat', 'task']), count: z.number().int().positive(),
+    timed: z.number().int().nonnegative(), elapsedMs: z.number().int().nonnegative(),
+    priced: z.number().int().nonnegative(), costEur: z.number().nonnegative(),
+  }).strict()).max(100).optional(),
   title: z.string().max(120).optional(), taskModel: assistantChatModelSchema.optional(), context: assistantChatContextSchema.optional(),
   /** The run this conversation's text goes to; absent means the ordinary chat. */
   moduleTarget: assistantChatModuleTargetSchema.optional(),
-  conversations: z.array(z.object({ id: uuidSchema, title: z.string().max(120), updatedAt: dateTimeSchema, count: z.number().int().nonnegative(), busy: z.boolean(), context: assistantChatContextSchema.optional() }).strict()).max(100).optional(),
+  conversations: z.array(z.object({ id: uuidSchema, title: z.string().max(120), updatedAt: dateTimeSchema, count: z.number().int().nonnegative(), busy: z.boolean(), pinned: z.boolean().optional(), context: assistantChatContextSchema.optional() }).strict()).max(100).optional(),
   query: z.string().max(200).optional(), activeConversationId: uuidSchema.optional(),
   activity: z.object({ message: z.string().max(500), updatedAt: dateTimeSchema }).strict().optional(),
   memories: z.array(assistantMemorySchema).max(100).optional(), connections: z.array(assistantConnectionSchema).max(20).optional(),
@@ -174,6 +186,7 @@ export const assistantChatViewSchema = z.object({
   budgetError: z.string().max(500).optional(),
   /** Watches, their own model and the conversation that receives their results. */
   watches: z.array(assistantWatchViewSchema).max(20).optional(), watchModel: assistantChatModelSchema.optional(), watchNotifications: z.boolean().optional(),
+  watchQuiet: assistantWatchQuietSchema.optional(), watchTrial: assistantWatchTrialSchema.optional(),
   /** The host clears a named conversation; an older host clears only the selected one. */
   clearById: z.literal(true).optional(),
   watchConversationId: uuidSchema.optional(), watchesError: z.string().max(500).optional(),

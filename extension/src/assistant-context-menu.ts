@@ -1,5 +1,6 @@
 import { node } from './module-views';
 import { section } from './assistant-controls';
+import { assistantWatchPage } from '../../shared/assistant-watch-selection';
 
 /**
  * "Fråga Tabai" in Chrome's context menu and the Dela shortcut. The service worker
@@ -16,6 +17,7 @@ export const ASSISTANT_PANEL_REQUEST_MS = 60_000;
 /** The context menu, on ordinary web pages only. */
 export const ASSISTANT_MENU_ITEMS = [
   { id: 'tabai-ask-selection', kind: 'selection', title: 'Fråga Tabai om ”%s”', contexts: ['selection'] },
+  { id: 'tabai-watch-selection', kind: 'watch', title: 'Bevaka med TabAI', contexts: ['selection'] },
   { id: 'tabai-share-page', kind: 'page', title: 'Dela sidan med Tabai', contexts: ['page'] },
   { id: 'tabai-ask-link', kind: 'link', title: 'Fråga Tabai om länken', contexts: ['link'] },
 ] as const;
@@ -38,12 +40,12 @@ let syncing: Promise<void> = Promise.resolve();
  * leaves it the request. When no panel can open, the request says why instead, so
  * the panel explains it the next time it is opened.
  */
-export function assistantPanelRequest(kind: AssistantPanelRequestKind, tab: chrome.tabs.Tab | undefined, url: string | undefined): Promise<void> {
+export function assistantPanelRequest(kind: AssistantPanelRequestKind, tab: chrome.tabs.Tab | undefined, url: string | undefined, refusal?: string): Promise<void> {
   const id = crypto.randomUUID(), at = Date.now(), windowId = tab?.windowId;
   let opened: Promise<unknown>;
   try { opened = windowId !== undefined && windowId >= 0 ? chrome.sidePanel.open({ windowId }) : Promise.reject(new Error('No window')); }
   catch (error) { opened = Promise.reject(error); }
-  return opened.then((): AssistantPanelRequest => tab?.id !== undefined && url ? { id, at, kind, windowId: windowId!, tabId: tab.id, url } : { id, at, kind: 'failed', message: ASSISTANT_PANEL_NO_PAGE },
+  return opened.then((): AssistantPanelRequest => !refusal && tab?.id !== undefined && url ? { id, at, kind, windowId: windowId!, tabId: tab.id, url } : { id, at, kind: 'failed', message: refusal || ASSISTANT_PANEL_NO_PAGE },
     (): AssistantPanelRequest => ({ id, at, kind: 'failed', message: ASSISTANT_PANEL_CLOSED }))
     .then(request => chrome.storage.session.set({ [ASSISTANT_PANEL_REQUEST_KEY]: request })).catch(() => {});
 }
@@ -51,6 +53,14 @@ export function assistantPanelRequest(kind: AssistantPanelRequestKind, tab: chro
 export function assistantMenuClicked(info: chrome.contextMenus.OnClickData, tab?: chrome.tabs.Tab): Promise<void> | undefined {
   const item = ASSISTANT_MENU_ITEMS.find(entry => entry.id === info.menuItemId);
   if (!item) return undefined;
+  if (item.kind === 'watch') {
+    try {
+      if (info.editable || info.frameId) throw new Error('Markera synlig text i huvudsidan, utanför redigerbara fält.');
+      return assistantPanelRequest(item.kind, tab, assistantWatchPage(info.pageUrl ?? tab?.url ?? ''));
+    } catch (error) {
+      return assistantPanelRequest(item.kind, tab, undefined, error instanceof Error ? error.message : ASSISTANT_PANEL_NO_PAGE);
+    }
+  }
   return assistantPanelRequest(item.kind, tab, item.kind === 'link' ? info.linkUrl : info.pageUrl ?? tab?.url);
 }
 /**
@@ -132,7 +142,7 @@ export function watchAssistantPanelRequests(element: HTMLElement, take: (request
  * listeners when its panel goes, so a panel created again never adds another pair.
  */
 export function assistantContextMenuSetting(): { element: HTMLElement; stop: () => void } {
-  const result = section('Högerklicksmenyn', 'context-menu', 'Fråga Tabai om markerad text, dela sidan eller fråga om en länk direkt från Chromes högerklicksmeny på webbsidor. Ingenting läses förrän du väljer något i menyn.');
+  const result = section('Högerklicksmenyn', 'context-menu', 'Fråga Tabai om markerad text, bevaka ett värde på en offentlig sida, dela sidan eller fråga om en länk. Ingenting läses förrän du väljer något i menyn.');
   const label = node('label', '', 'checkpoint-option'), toggle = node('input'), status = node('p', '', 'muted assistant-context-menu-status'), shortcut = node('p', '', 'muted assistant-shortcut');
   toggle.type = 'checkbox'; toggle.name = 'context-menu';
   label.append(toggle, document.createTextNode('Visa Tabai i högerklicksmenyn'));

@@ -8,6 +8,7 @@ export const assistantSearchResultSchema = z.object({
 }).strict();
 export type AssistantSearchResult = z.infer<typeof assistantSearchResultSchema>;
 export const assistantSearchViewSchema = z.object({
+  scope: z.literal('chat').optional(),
   query: z.string().max(200), results: z.array(assistantSearchResultSchema).max(100),
   scanned: z.number().int().nonnegative(), nextOffset: z.number().int().nonnegative().optional(),
   warnings: z.array(z.string().max(300)).max(8),

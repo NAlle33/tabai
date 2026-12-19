@@ -26,7 +26,7 @@ export function handleAssistantNotice(value: unknown): Promise<void> {
   const notice = assistantNoticeSchema.safeParse(value);
   if (!notice.success) return Promise.resolve();
   const run = queue.then(async () => {
-    const { id, count, critical, desktop, kind, watchEvent, routineEvent, routineTitle } = notice.data;
+    const { id, count, critical, desktop, kind, watchEvent, watchCount, routineEvent, routineTitle } = notice.data;
     await chrome.action.setBadgeBackgroundColor({ color: "#93c5fd" });
     await chrome.action.setBadgeText({ text: count ? count > 99 ? "99+" : String(count) : "" });
     await chrome.action.setTitle({ title: count ? `Tabai · ${count} punkter att granska` : "Tabai" });
@@ -38,7 +38,8 @@ export function handleAssistantNotice(value: unknown): Promise<void> {
     // Reserve before dispatch. Reconnect or a lost receipt never replays an alert.
     await chrome.storage.local.set({ [KEY]: [...delivered, id] });
     await chrome.notifications.create(`tabai-assistant-${id}`, { type: "basic", iconUrl: chrome.runtime.getURL("icons/tabai-128.png"),
-      ...(kind === "watch" && watchEvent === "paused" ? { title: "En bevakning har pausats", message: "Den pausades efter tre misslyckade körningar i rad. Slå på den igen i listan Bevakningar i Tabai." }
+      ...(kind === "watch" && watchCount ? { title: "Bevakningar under tysta timmar", message: `${watchCount} ${watchCount === 1 ? 'händelse väntar' : 'händelser väntar'} i samtalet Bevakningar.` }
+        : kind === "watch" && watchEvent === "paused" ? { title: "En bevakning har pausats", message: "Den pausades efter tre misslyckade körningar i rad. Slå på den igen i listan Bevakningar i Tabai." }
         : kind === "watch" ? { title: "En bevakning har slagit till", message: "Resultatet finns i samtalet Bevakningar i Tabai." }
         // The routine's own name only; its question and answer stay in the panel.
         : kind === "routine" && routineEvent === "paused" ? { title: "En rutin har pausats", message: `Rutinen ${routineTitle} pausades efter tre misslyckade körningar i rad. Slå på den igen under Inställningar → Rutiner i Tabai.` }

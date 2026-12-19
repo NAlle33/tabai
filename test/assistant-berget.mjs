@@ -121,6 +121,33 @@ try {
   await assert.rejects(stopped.complete(model, [], [], aborted.signal, 1000, event => { if (event.partial !== undefined) { partials++; aborted.abort(); } }, true), /stoppades/);
   assert.equal(partials, 1, 'no preview after stop');
   assert.equal(budget.view().entries.at(-1).status, 'uncertain');
+  // Stop after the real reservation is durable but before reserve returns to the client.
+  const beforeSend = new AbortController();
+  class InterruptedBudget extends AssistantBudget {
+    async reserve(...args) {
+      const id = await super.reserve(...args);
+      assert.equal(this.view().entries.at(-1).status, 'reserved');
+      beforeSend.abort();
+      return id;
+    }
+  }
+  const interrupted = new InterruptedBudget(join(dir, 'interrupted'));
+  let dispatches = 0;
+  const unsent = new BergetClient(fakeKey, async url => {
+    if (url.endsWith('/models/')) return json({ data: [priced()] });
+    dispatches++; return json(answer);
+  }, { budget: interrupted, runId: 'stopped-before-send' });
+  await assert.rejects(unsent.complete(model, [], [], beforeSend.signal), /stoppades/);
+  assert.equal(dispatches, 0);
+  assert.deepEqual(interrupted.view().entries, [], 'an unsent call leaves no reservation or charge');
+  const afterSend = new AbortController();
+  const sent = new BergetClient(fakeKey, async url => {
+    if (url.endsWith('/models/')) return json({ data: [priced()] });
+    dispatches++; afterSend.abort(); throw new Error('connection lost');
+  }, { budget: interrupted, runId: 'stopped-after-send' });
+  await assert.rejects(sent.complete(model, [], [], afterSend.signal), /stoppades/);
+  assert.equal(dispatches, 1);
+  assert.deepEqual(interrupted.view().entries.map(entry => entry.status), ['uncertain'], 'a stop once HTTP starts keeps the reservation');
   const wrongModel = new BergetClient(fakeKey, async url => url.endsWith('/models/') ? json({ data: [priced()] }) : stream([`data: ${JSON.stringify({ model: 'another-model', choices: [{ index: 0, delta: {}, finish_reason: null }] })}\n\n`, terminal]), { budget, runId: 'wrong-model' });
   await assert.rejects(wrongModel.complete(model, [], [], signal, 1000, () => {}, true), /annan modell/);
   assert.equal(budget.view().entries.at(-1).status, 'uncertain');
