@@ -20,7 +20,7 @@ try {
   const source = await build({ entryPoints: ["extension/src/browser-tools.ts"], bundle: true, write: false, platform: "node", format: "esm",
     plugins: [{ name: "cdp-boundary", setup(plugin) {
       const modules = {
-        "./cdp": "export const cdpSend=(_tab,method,params)=>globalThis[Symbol.for('tabai-keyboard-input-test')](method,params);export const withRuntimeDomain=(_tab,operation)=>operation()",
+        "./cdp": "export const cdpSend=async(_tab,method,params,guard)=>{await guard?.();return globalThis[Symbol.for('tabai-keyboard-input-test')](method,params)};export const withRuntimeDomain=(_tab,operation)=>operation()",
         "./diagnostics": "export const executeScript=(...args)=>globalThis[Symbol.for('tabai-keyboard-synthetic-test')](...args)",
         "./tab-group-helpers": "export const sessionOf=()=> 'owner';export const assertTabInGroup=async()=>({})",
         "./browser-pointer": "export const browserPointer=()=>{throw new Error('Unexpected pointer path')}",
@@ -77,7 +77,7 @@ try {
   commands = []; paints = [ready]; inputError = new Error("ambiguous key-up failure");
   await assert.rejects(toolComputer({ tabId: 1, action: "key", text: "Enter" }), /ambiguous key-up/);
   assert.deepEqual(keys().map(command => command.params.type), ["keyDown", "keyUp"], "a dispatched key is never repeated after an uncertain release");
-  commands = []; paints = [true];
+  commands = []; paints = [{ editable: true }];
   await assert.rejects(toolComputer({ tabId: 1, action: "type", text: "once" }), /ambiguous key-up/);
   assert.equal(commands.filter(command => command.method === "Input.insertText").length, 1);
   assert.equal(syntheticCalls, 0, "trusted keyboard errors never fall back to synthetic events or submit");
@@ -91,7 +91,7 @@ try {
   globalThis[Symbol.for("tabai-keyboard-synthetic-test")] = async injection => { injected.push(injection.func?.name); return [{ result: { ok: true } }]; };
   const inputs = () => commands.filter(command => command.method.startsWith("Input."));
   await check("type without a ref while focus is inside a frame names the frame-ref route", async () => {
-    commands = []; paints = ["frame"]; inputError = undefined; injected.length = 0;
+    commands = []; paints = [{ frame: true }]; inputError = undefined; injected.length = 0;
     await assert.rejects(toolComputer({ tabId: 1, action: "type", text: "lost" }),
       error => /inside a frame/i.test(error.message) && /ref_N@frameId/.test(error.message) || assert.fail(error.message));
     assert.deepEqual(inputs(), [], "no text is inserted into an unknown frame");
@@ -187,25 +187,30 @@ try {
     };
     const trusted = Symbol.for("tabai-keyboard-trusted-test");
     const { cdpInteract } = await bundle("extension/src/computer-input.ts", {
-      "./cdp": "export const cdpSend=(_tab,method,params)=>globalThis[Symbol.for('tabai-keyboard-trusted-test')].cdp(method,params)",
+      "./cdp": "export const cdpSend=(_tab,method,params,guard)=>globalThis[Symbol.for('tabai-keyboard-trusted-test')].cdp(method,params,guard)",
       "./element-ref": "export const parseRef=ref=>({base:ref.split('@')[0],frameId:Number(ref.split('@')[1]??0)});export const deepByAttrExpr=()=>'globalThis.__target';export const evaluateRefInTab=(_tab,_ref,expression)=>globalThis[Symbol.for('tabai-keyboard-trusted-test')].evaluate(expression)",
     });
     // The trusted path's focus check runs as the real expression against the fake page.
-    const trustedRun = async (tagName, props, action, text) => {
+    const trustedRun = async (tagName, props, action, text, beforeRetry) => {
       const { document, make } = page();
       const target = make(tagName, props);
-      const context = vm.createContext({ document, __target: target });
+      const context = vm.createContext({ document, __target: target, window: { __ccmcpRefState: {} } });
       const inputs = [];
       globalThis[trusted] = {
-        cdp: async (method, params) => {
+        cdp: async (method, params, guard) => {
           if (method === "Runtime.evaluate") return { result: { value: { document: 1, painted: true } } };
+          await guard?.();
+          if (beforeRetry) {
+            beforeRetry({ document, make, target, context });
+            await guard?.();
+          }
           inputs.push(method);
           return {};
         },
         evaluate: async expression => ({ result: { value: vm.runInContext(expression, context) } }),
       };
       let error;
-      try { await cdpInteract({ tabId: 1, action, ref: "ref_1", text }); } catch (caught) { error = caught; }
+      try { await cdpInteract({ tabId: 1, action, ref: "ref_1", text }, () => {}); } catch (caught) { error = caught; }
       return { error, inputs, target };
     };
     const { pageInteract } = await bundle("extension/src/injected-interaction-scripts.ts", {});
@@ -241,6 +246,14 @@ try {
       assert.equal(error, undefined, error?.message);
       assert.deepEqual(inputs, ["Input.insertText"]);
     });
+    for (const action of ["type", "key"]) {
+      await keyboardCheck(`trusted ${action} rechecks focus after a debugger reattachment without refocusing`, async () => {
+        const { error, inputs, target } = await trustedRun("INPUT", {}, action, "a", ({ make }) => make("INPUT").focus());
+        assert.match(error?.message ?? "", /focus/i);
+        assert.equal(target.focusCalls, 1);
+        assert.deepEqual(inputs, []);
+      });
+    }
     for (const [label, props, pattern] of [["read-only", { readOnly: true }, /read-only/], ["disabled", { disabled: true }, /disabled/]]) {
       await keyboardCheck(`synthetic type with a ref to a ${label} field is refused before anything is dispatched`, () => {
         const { result, target } = syntheticRun(props, "type", "abc");

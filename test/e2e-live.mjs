@@ -37,6 +37,11 @@ const fixturePages = {
 const serveFixture = (request, response) => {
   response.setHeader("Content-Type", "text/html; charset=utf-8");
   response.setHeader("Cache-Control", "no-store");
+  if (request.url === "/pending-xhr") {
+    const timer = setTimeout(() => response.end("late"), 5000);
+    response.on("close", () => clearTimeout(timer));
+    return;
+  }
   const page = fixturePages[new URL(request.url, "http://127.0.0.1").pathname];
   response.end(page ?? '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tabai test page</title><h1>Tabai test page</h1><p>Browser interaction fixture.</p><a href="/example">Example link</a>');
 };
@@ -429,6 +434,24 @@ check("second XMLHttpRequest.send throws", !xhrThrow.isError && xhrThrow.text ==
 const xhrIdleStart = Date.now();
 const xhrIdle = await call("wait_for", { tabId, networkIdle: true, idleMs: 100, timeoutMs: 1500 });
 check("XHR synchronous throw does not strand the network-idle counter", !xhrIdle.isError && Date.now() - xhrIdleStart < 1500, xhrIdle.text.slice(0, 80));
+for (const resend of [false, true]) {
+  const reopened = await call("javascript_tool", {
+    tabId,
+    text: `(()=>{
+      const xhr=new XMLHttpRequest(), counts=[];
+      xhr.open('GET','/pending-xhr'); xhr.send(); counts.push(window.__ccmcpInflight);
+      try { xhr.open('bad method','/'); return 'invalid open succeeded'; } catch { counts.push(window.__ccmcpInflight); }
+      try { xhr.send(); return 'duplicate send succeeded'; } catch { counts.push(window.__ccmcpInflight); }
+      xhr.open('GET','/replacement'); counts.push(window.__ccmcpInflight);
+      if (${resend}) { xhr.send(); counts.push(window.__ccmcpInflight); }
+      return counts.join(',');
+    })()`,
+  });
+  check(`successful XHR reopen alone retires the old send (resend=${resend})`,
+    !reopened.isError && reopened.text === (resend ? "1,1,1,0,1" : "1,1,1,0"), reopened.text);
+  const idle = await call("wait_for", { tabId, networkIdle: true, idleMs: 100, timeoutMs: 1500 });
+  check(`XHR reopen reaches network idle (resend=${resend})`, !idle.isError, idle.text.slice(0, 80));
+}
 
 // select_option (native <select>)
 await call("javascript_tool", {
@@ -783,6 +806,45 @@ try {
   /* keep gifDetail */
 }
 check("gif_creator export (valid GIF file)", gifOk, gifDetail);
+let gifClosed = skip("needs the harness's CDP endpoint to observe the recording timer");
+if (browserEndpoint) {
+  gifClosed = await withBrowser(async observer => {
+    const worker = extensionWorker((await observer.rpc("Target.getTargets")).targetInfos);
+    if (!worker) return false;
+    const { sessionId } = await observer.rpc("Target.attachToTarget", { targetId: worker.targetId, flatten: true });
+    const inspect = async expression => {
+      const { result, exceptionDetails } = await observer.rpc("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+      return result.value;
+    };
+    // Observe real worker intervals during this recording without changing their timing.
+    await inspect(`(()=>{
+      const start=self.setInterval, clear=self.clearInterval, ids=new Set();
+      self.setInterval=(...args)=>{const id=start(...args); if(args[1]===500) ids.add(id); return id};
+      self.clearInterval=id=>{ids.delete(id); clear(id)};
+      self.gifTimers=ids;
+      self.restoreTimers=()=>{self.setInterval=start; self.clearInterval=clear; delete self.gifTimers; delete self.restoreTimers};
+    })()`);
+    let target;
+    try {
+      target = JSON.parse((await call("tabs_create_mcp")).text).tabId;
+      await call("navigate", { tabId: target, url: fixtureUrl, waitUntil: "load" });
+      const started = await call("gif_creator", { action: "start_recording", tabId: target });
+      if (started.isError || await inspect("gifTimers.size") !== 1) return false;
+      const closed = await call("tabs_close_mcp", { tabId: target });
+      if (closed.isError) return false;
+      target = undefined;
+      for (const end = Date.now() + 2000; Date.now() < end && await inspect("gifTimers.size");) await sleep(50);
+      const exported = await call("gif_creator", { action: "export", tabId, maxWidth: 120 });
+      return await inspect("gifTimers.size") === 0 && !exported.isError && !!JSON.parse(exported.text).path;
+    } finally {
+      if (target) await call("tabs_close_mcp", { tabId: target });
+      await call("gif_creator", { action: "clear", tabId });
+      await inspect("restoreTimers()");
+    }
+  });
+}
+check("gif_creator stops its timer on tab closure and keeps captured frames exportable", gifClosed);
 
 // --- New tools: health, dialog, print_to_pdf, cookies, screenshot, emulate_device,
 //     tab_switch, file_drop, download ---

@@ -182,32 +182,40 @@
     const XHR = window.XMLHttpRequest;
     const open = XHR.prototype.open;
     const send = XHR.prototype.send;
+    const pending = new WeakMap<object, () => void>();
     XHR.prototype.open = function (this: any, method: string, url: string) {
-      this.__ccmcp = { method: String(method).toUpperCase(), url: String(url), start: 0 };
-      return (open as any).apply(this, arguments);
+      // open() may synchronously fire readystatechange and the page may send
+      // from there. Publish the new metadata first, rolling back on rejection.
+      const previous = this.__ccmcp;
+      const meta = { method: String(method).toUpperCase(), url: String(url), start: 0 };
+      this.__ccmcp = meta;
+      try {
+        (open as any).apply(this, arguments);
+      } catch (error) {
+        if (this.__ccmcp === meta) this.__ccmcp = previous;
+        throw error;
+      }
+      // Reopening an active request can cancel it without firing loadend.
+      pending.get(previous)?.();
     };
     XHR.prototype.send = function (this: any) {
       const meta = this.__ccmcp;
-      let finish: (() => void) | undefined;
-      if (meta) {
-        meta.start = Date.now();
-        incInflight();
-        let counted = true;
-        finish = () => {
-          if (!counted) return;
-          counted = false;
-          decInflight();
-          pushNet({ type: "xhr", method: meta.method, url: meta.url, status: this.status, ms: Date.now() - meta.start, ts: meta.start });
-        };
-        this.addEventListener("loadend", finish, { once: true });
-      }
+      // A duplicate send throws natively and must leave the first send intact.
+      if (!meta || pending.has(meta)) return (send as any).apply(this, arguments);
+      meta.start = Date.now();
+      incInflight();
+      const finish = () => {
+        if (!pending.delete(meta)) return;
+        this.removeEventListener("loadend", finish);
+        decInflight();
+        pushNet({ type: "xhr", method: meta.method, url: meta.url, status: this.status, ms: Date.now() - meta.start, ts: meta.start });
+      };
+      pending.set(meta, finish);
+      this.addEventListener("loadend", finish);
       try {
         return (send as any).apply(this, arguments);
       } catch (error) {
-        if (finish) {
-          this.removeEventListener("loadend", finish);
-          finish();
-        }
+        finish();
         throw error;
       }
     };

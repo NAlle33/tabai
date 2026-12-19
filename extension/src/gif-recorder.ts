@@ -11,6 +11,7 @@ import { assertTabInGroup, sessionOf } from "./tab-group-helpers";
 import { GIFEncoder, quantize, applyPalette } from "gifenc";
 
 const MAX_FRAMES = 60;
+const MAX_CAPTURE_FAILURES = 3;
 const INTERVAL_MS = 500;
 const NO_RECORDING = "No frames recorded for this session — recordings live in the service worker's memory and are lost if it idles for 30 s; record and export in one flow";
 
@@ -20,9 +21,20 @@ interface RecState {
   timer: ReturnType<typeof setInterval> | null;
   tabId: number;
   groupId: number; // the MCP group the recording tab belonged to (re-checked per frame)
+  failures: number;
   capture?: Promise<void>;
 }
 const recordings = new Map<string, RecState>();
+
+function stopCapture(state: RecState): void {
+  if (state.timer !== null) clearInterval(state.timer);
+  state.timer = null;
+  state.active = false;
+}
+
+chrome.tabs.onRemoved.addListener(tabId => {
+  for (const state of recordings.values()) if (state.tabId === tabId) stopCapture(state);
+});
 
 async function captureFrame(sessionId: string, state: RecState): Promise<void> {
   if (recordings.get(sessionId) !== state || state.frames.length >= MAX_FRAMES) return;
@@ -33,22 +45,30 @@ async function captureFrame(sessionId: string, state: RecState): Promise<void> {
 }
 
 async function takeFrame(sessionId: string, state: RecState): Promise<void> {
-  const { tabId, groupId: recGroup } = state;
+  const { tabId } = state;
+  // Failure to prove ownership is terminal. Only screenshot failures may be
+  // transient, and a later frame must pass both ownership checks again.
+  const stillOwned = async () => {
+    try {
+      const tab = await assertTabInGroup(sessionId, tabId);
+      if (tab.groupId === state.groupId && recordings.get(sessionId) === state) return true;
+    } catch { /* stop below */ }
+    stopCapture(state);
+    return false;
+  };
+  if (!await stillOwned()) return;
   try {
-    // Trust-boundary choke point: only capture while the tab is still in the
-    // recording's MCP group, with its current session identity still verified.
-    const tab = await assertTabInGroup(sessionId, tabId);
-    if (tab.groupId !== recGroup || recordings.get(sessionId) !== state) return;
     const shot = await cdpSend<{ data: string }>(tabId, "Page.captureScreenshot", {
       format: "jpeg",
       quality: 60,
     });
-    if (shot?.data && recordings.get(sessionId) === state && state.frames.length < MAX_FRAMES) {
-      const current = await assertTabInGroup(sessionId, tabId);
-      if (current.groupId === recGroup && recordings.get(sessionId) === state) state.frames.push(shot.data);
-    }
+    if (!shot?.data) throw new Error("Missing screenshot");
+    if (!await stillOwned()) return;
+    state.frames.push(shot.data);
+    state.failures = 0;
+    if (state.frames.length >= MAX_FRAMES) stopCapture(state);
   } catch {
-    /* skip a frame if the tab left the group / closed / capture transiently fails */
+    if (++state.failures >= MAX_CAPTURE_FAILURES) stopCapture(state);
   }
 }
 
@@ -67,9 +87,10 @@ export async function toolGifCreator(args: {
       // re-checks current session ownership before and after every frame.
       const recTab = await assertTabInGroup(sessionId, args.tabId);
       const prev = recordings.get(sessionId);
-      if (prev?.timer) clearInterval(prev.timer);
+      if (prev) stopCapture(prev);
       const state: RecState = {
         active: true,
+        failures: 0,
         frames: [],
         timer: null,
         tabId: args.tabId,
@@ -77,18 +98,14 @@ export async function toolGifCreator(args: {
       };
       recordings.set(sessionId, state);
       await captureFrame(sessionId, state);
-      if (recordings.get(sessionId) !== state || !state.active) return { ok: true, recording: false };
+      if (recordings.get(sessionId) !== state) return { ok: true, recording: false };
+      if (!state.frames.length) {
+        recordings.delete(sessionId);
+        throw new Error("GIF recording could not capture its first frame. Check tab ownership and debugger access.");
+      }
+      if (!state.active) return { ok: true, recording: false };
       state.timer = setInterval(() => {
         if (recordings.get(sessionId) !== state || !state.active) return;
-        if (state.frames.length >= MAX_FRAMES) {
-          // Cap reached — stop the capture loop. Otherwise a forgotten recording
-          // keeps the 500ms timer firing forever, pinning the MV3 service worker
-          // awake and holding the debugger attachment.
-          if (state.timer) clearInterval(state.timer);
-          state.timer = null;
-          state.active = false;
-          return;
-        }
         void captureFrame(sessionId, state);
       }, INTERVAL_MS);
       return { ok: true, recording: true };
@@ -96,19 +113,15 @@ export async function toolGifCreator(args: {
     case "stop_recording": {
       const state = recordings.get(sessionId);
       if (!state) throw new Error(NO_RECORDING);
-      if (state?.timer) clearInterval(state.timer);
-      if (state) {
-        state.active = false;
-        state.timer = null;
+      if (state.active) {
+        stopCapture(state);
         await state.capture;
         await captureFrame(sessionId, state); // final frame (from the recording tab)
       }
-      return { ok: true, frames: state?.frames.length ?? 0 };
+      return { ok: true, frames: state.frames.length };
     }
     case "clear": {
-      const state = recordings.get(sessionId);
-      if (state?.timer) clearInterval(state.timer);
-      recordings.delete(sessionId);
+      reapGifState(sessionId);
       return { ok: true, cleared: true };
     }
     case "export": {
@@ -160,6 +173,6 @@ export async function toolGifCreator(args: {
  *  capture timer so it doesn't keep spinning after the session is gone). */
 export function reapGifState(sessionId: string): void {
   const s = recordings.get(sessionId);
-  if (s?.timer) clearInterval(s.timer);
+  if (s) stopCapture(s);
   recordings.delete(sessionId);
 }

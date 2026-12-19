@@ -4,6 +4,7 @@ import { watchdog } from './watchdog.mjs';
 
 const stopWatchdog = watchdog();
 const eventHandlers = new Map(), timers = new Map();
+const removedListeners = [];
 const owns = new Map([[1, 'first'], [2, 'first']]);
 const replies = [];
 let capture, ownership, onRelease;
@@ -16,7 +17,7 @@ const originalInterval = globalThis.setInterval, originalClear = globalThis.clea
 globalThis.setInterval = callback => { const id = {}; timers.set(id, callback); return id; };
 globalThis.clearInterval = id => timers.delete(id);
 globalThis.chrome = {
-  runtime: {}, tabs: { onRemoved: { addListener() {} }, async get(id) { return { id, groupId: owns.get(id) === 'first' ? 7 : 8 }; } },
+  runtime: {}, tabs: { onRemoved: { addListener(listener) { removedListeners.push(listener); } }, async get(id) { return { id, groupId: owns.get(id) === 'first' ? 7 : 8 }; } },
   debugger: { onDetach: { addListener() {} }, sendCommand(_target, method, params, callback) { assert.equal(method, 'Page.handleJavaScriptDialog'); replies.push(params); callback(); },
     async getTargets() { return targets; } },
 };
@@ -97,7 +98,28 @@ try {
   ownership = async () => { throw new Error('identity unavailable'); };
   [...timers.values()][0](); await tick();
   assert.equal(captures, 1, 'unavailable ownership cannot dispatch another screenshot');
+  assert.equal(timers.size, 0, 'unavailable ownership immediately stops the recording timer');
   ownership = undefined; reapGifState('first');
+
+  capture = async () => { throw new Error('capture failed'); };
+  await assert.rejects(toolGifCreator({ ...args, action: 'start_recording' }), /first frame/i);
+  assert.equal(timers.size, 0, 'a failed first frame cannot leave an active timer');
+  captures = 0;
+  capture = async () => ++captures === 1 || captures === 4 ? { data: 'owned-frame' } : {};
+  await toolGifCreator({ ...args, action: 'start_recording' });
+  for (let count = 0; count < 6; count++) {
+    assert.equal(timers.size, 1, 'the successful fourth capture resets the failure count');
+    [...timers.values()][0](); await tick();
+  }
+  assert.equal(timers.size, 0, 'persistent capture failures stop the timer');
+  assert.equal((await toolGifCreator({ ...args, action: 'stop_recording' })).frames, 2);
+  assert.equal(captures, 7, 'stop after automatic shutdown keeps earlier frames without retrying capture');
+  capture = async () => ({ data: 'owned-frame' });
+  await toolGifCreator({ ...args, action: 'start_recording' });
+  for (const listener of removedListeners) listener(1);
+  assert.equal(timers.size, 0, 'closing the recording tab stops its timer immediately');
+  assert.equal((await toolGifCreator({ ...args, action: 'stop_recording' })).frames, 1);
+  reapGifState('first');
 
   // A tab that left every mapped group is the user's again: its dialogs are no
   // longer answered, emulation is cleared and the debugger detaches. A tab that

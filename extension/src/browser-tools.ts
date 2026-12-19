@@ -441,7 +441,7 @@ export async function toolComputer(args: {
       const CDP_ACTIONS = ["left_click", "right_click", "double_click", "type", "key"];
       if (args.documentId === undefined && frameId === 0 && CDP_ACTIONS.includes(args.action) && !coordPointer) {
         try {
-          return await cdpInteract(args);
+          return await cdpInteract(args, async () => { await assertTabInGroup(sessionId, args.tabId); });
         } catch (e) {
           // Once trusted keyboard input is selected, neither readiness failure
           // nor an uncertain dispatch may replay it as synthetic input/submit.

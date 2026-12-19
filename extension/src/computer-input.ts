@@ -1,4 +1,4 @@
-import { cdpSend } from "./cdp";
+import { cdpSend, type DispatchGuard } from "./cdp";
 import { NoFallbackError } from "./tool-error";
 import { parseRef, deepByAttrExpr, evaluateRefInTab } from "./element-ref";
 // Trusted pointer/keyboard input via CDP (isTrusted events native widgets honor).
@@ -143,6 +143,34 @@ async function ensureKeyboardPaint(tabId: number): Promise<void> {
   }
 }
 
+// Serialized for Runtime.evaluate. Only ref-based calls run in the extension
+// world and may consult the per-document ref state. Descend through open shadow
+// roots for both routes. Never focus a frame or trust it as a keyboard target.
+function focusRef(target?: HTMLElement, move = false) {
+  const frame = (node: Element | null) => node?.tagName === "IFRAME" || node?.tagName === "FRAME";
+  if (target && frame(target)) return { frame: true };
+  if (move) target?.focus?.();
+  let active = document.activeElement;
+  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+  if (!active || frame(active)) return { frame: frame(active) };
+  const editable = active.tagName === "INPUT" || active.tagName === "TEXTAREA"
+    ? !(active as HTMLInputElement).readOnly && !active.matches(":disabled")
+    : (active as HTMLElement).isContentEditable === true;
+  if (!target) return { editable };
+  let node: Element | null = active;
+  while (node && node !== target) node = node.parentElement ?? (node.getRootNode() as ShadowRoot).host;
+  if (node !== target && !(target.isContentEditable && active.contains(target))) return { focused: false };
+  // A host can delegate to several different controls. Comparing the host alone
+  // would miss a focus change between two of its descendants.
+  const state = (window as any).__ccmcpRefState;
+  const ids: WeakMap<Element, number> = state.focusIds ??= new WeakMap();
+  if (move && !ids.has(active)) {
+    state.lastFocusId = (state.lastFocusId ?? 0) + 1;
+    ids.set(active, state.lastFocusId);
+  }
+  return { focused: true, editable, focusId: ids.get(active) };
+}
+
 export async function cdpInteract(args: {
   action: string;
   tabId: number;
@@ -151,7 +179,7 @@ export async function cdpInteract(args: {
   text?: string;
   repeat?: number;
   modifiers?: string;
-}): Promise<{ ok: boolean; info: string; via: string }> {
+}, assertOwnership: DispatchGuard): Promise<{ ok: boolean; info: string; via: string }> {
   const tabId = args.tabId;
   const refExpr = () => {
     const { base, frameId } = parseRef(String(args.ref));
@@ -184,24 +212,37 @@ export async function cdpInteract(args: {
           ? "e.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,cancelable:true}));"
           : "e.click();"
       }return true;})()`);
-  // Authenticate the ref and move keyboard focus to it, so trusted input lands in
-  // the named field and a stale ref fails before anything is dispatched. Focus
-  // counts when it rests on the ref or inside it (a shadow host that delegates
-  // focus), or on the editing host that contains a contenteditable ref.
-  // A frame element is refused before it is focused: focus inside the frame
-  // counts as focus on it, so the keys would go to whatever the frame has
-  // focused. Insertion into a read-only or disabled control does nothing, so
-  // for type it is not editable (the `:disabled` copy is listed in the banner of
-  // injected-interaction-scripts.ts).
-  const focusRef = async (requireEditable: boolean) => {
-    const r = await evaluateRefInTab<any>(tabId, args.ref!,
-      `(()=>{const e=${refExpr()};if(e.tagName==='IFRAME'||e.tagName==='FRAME')return {frame:true};if(typeof e.focus==='function')e.focus();let a=document.activeElement;while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;let n=a;while(n&&n!==e)n=n.parentElement||n.getRootNode().host;const field=!!a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA');return {focused:!!a&&(n===e||(e.isContentEditable===true&&a.contains(e))),editable:!!a&&(field&&a.readOnly!==true&&!a.matches(':disabled')||a.isContentEditable===true)};})()`);
-    const state = r?.result?.value;
-    if (state?.frame === true) {
-      throw new NoFallbackError(`${args.ref} is a frame element, not a field in it; no input was dispatched. Pass the field's own frame ref (ref_N@frameId from read_page/find).`);
-    }
-    if (state?.focused !== true) throw new NoFallbackError(`${args.ref} could not take keyboard focus; no input was dispatched.`);
-    if (requireEditable && state.editable !== true) throw new NoFallbackError(`${args.ref} is not an editable field (read-only, disabled or not a text field); nothing was typed.`);
+  // Focus only once. The dispatch guard authenticates the same document, ref
+  // and active control after paint/attachment waits, including safe reattachment.
+  const keyboardGuard = async (type: boolean): Promise<DispatchGuard> => {
+    const ref = args.ref;
+    if (!ref) return async () => {
+      await assertOwnership();
+      if (!type) return;
+      const result = await cdpSend(tabId, "Runtime.evaluate", {
+        expression: `(${focusRef.toString()})()`, returnByValue: true,
+      });
+      const state = result?.result?.value;
+      if (state?.frame) {
+        throw new NoFallbackError("Keyboard focus is inside a frame. Trusted typing without a ref reaches the main frame only; pass the field's own ref (ref_N@frameId from read_page/find) to type into it.");
+      }
+      if (state?.editable !== true) throw new NoFallbackError("no focused editable element — click a writable field first");
+    };
+    const inspect = async (move: boolean) => {
+      const result = await evaluateRefInTab(tabId, ref, `(${focusRef.toString()})(${refExpr()},${move})`);
+      const state = result?.result?.value;
+      if (state?.frame) {
+        throw new NoFallbackError(`${ref} is a frame element or focus is inside a frame; no input was dispatched. Pass the field's own frame ref (ref_N@frameId from read_page/find).`);
+      }
+      if (state?.focused !== true || !state.focusId) throw new NoFallbackError(`${ref} does not have keyboard focus; no input was dispatched.`);
+      if (type && state.editable !== true) throw new NoFallbackError(`${ref} is not an editable field (read-only, disabled or not a text field); nothing was typed.`);
+      return state.focusId;
+    };
+    const focused = await inspect(true);
+    return async () => {
+      await assertOwnership();
+      if (await inspect(false) !== focused) throw new NoFallbackError("Keyboard focus changed; no input was dispatched.");
+    };
   };
   const button = args.action === "right_click" ? "right" : "left";
   const buttonsMask = button === "right" ? 2 : 1;
@@ -251,26 +292,7 @@ export async function cdpInteract(args: {
     }
     case "type": {
       if (typeof args.text !== "string") throw new Error("type needs text");
-      if (args.ref) {
-        await focusRef(true);
-      } else {
-        // Input.insertText into nothing is a silent no-op that would report ok —
-        // require a focused editable (descending through shadow hosts).
-        const focused = await cdpSend<any>(tabId, "Runtime.evaluate", {
-          expression: `(()=>{let e=document.activeElement;while(e&&e.shadowRoot&&e.shadowRoot.activeElement)e=e.shadowRoot.activeElement;if(!e)return false;const t=e.tagName;if(t==='IFRAME'||t==='FRAME')return 'frame';return t==='INPUT'||t==='TEXTAREA'||e.isContentEditable===true;})()`,
-          returnByValue: true,
-        });
-        // Every frame keeps its own active element and an unfocused window gives
-        // no way to tell which frame Chrome would type into, so trusted typing
-        // without a ref stays in the main frame instead of guessing.
-        if (focused?.result?.value === "frame") {
-          throw new NoFallbackError("Keyboard focus is inside a frame. Trusted typing without a ref reaches the main frame only; pass the field's own ref (ref_N@frameId from read_page/find) to type into it.");
-        }
-        if (focused?.result?.value !== true) {
-          throw new NoFallbackError("no focused editable element — click the field first");
-        }
-      }
-      await cdpSend(tabId, "Input.insertText", { text: args.text });
+      await cdpSend(tabId, "Input.insertText", { text: args.text }, await keyboardGuard(true));
       return { ok: true, info: `typed ${args.text.length} chars`, via: "cdp" };
     }
     case "key": {
@@ -284,11 +306,13 @@ export async function cdpInteract(args: {
         .split(/\s+/)
         .filter(Boolean)
         .map((token) => keyEvent(token, base));
-      if (args.ref) await focusRef(false);
+      let guard: DispatchGuard | undefined = await keyboardGuard(false);
       if (events.length) await ensureKeyboardPaint(tabId);
       for (let i = 0; i < times; i++) {
         for (const evt of events) {
-          await cdpSend(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...evt });
+          await cdpSend(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...evt }, guard);
+          // Tab and other keys may move focus intentionally after the first press.
+          guard = undefined;
           await cdpSend(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...evt });
         }
       }

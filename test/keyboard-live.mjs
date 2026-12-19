@@ -210,6 +210,46 @@ try {
     const values = JSON.parse(await evaluate(A, "JSON.stringify({first:document.getElementById('first').value,second:document.getElementById('second').value})"));
     assert.deepEqual(values, { first: "z", second: "into-second" });
   });
+  await test("a focus handler cannot redirect trusted Enter or text to another control", async () => {
+    const tabId = A.target;
+    const { first } = await frameFields(A);
+    await ok(A, "tab_switch", { tabId });
+    await evaluate(A, `(()=>{
+      const first=document.getElementById('first'), second=document.getElementById('second');
+      const button=document.createElement('button'); button.textContent='Other button'; button.id='other';
+      window.clicks=0; button.onclick=()=>window.clicks++; document.body.append(button);
+      first.onfocus=()=>queueMicrotask(()=>second.focus());
+      button.insertAdjacentHTML('beforebegin','<button id="source">Source button</button>');
+      document.getElementById('source').onfocus=()=>queueMicrotask(()=>button.focus());
+      return true;
+    })()`);
+    const found = JSON.parse(await ok(A, "find", { tabId, query: "Source button" })).matches;
+    const source = found.match(/\[(ref_\d+)\] button "Source button"/)?.[1];
+    assert.ok(source, found);
+    for (const [action, ref, text, redirected] of [["key", source, "Enter", "other"], ["type", first, "lost", "second"]]) {
+      const result = await call(A, "computer", { tabId, action, ref, text });
+      assert.equal(await evaluate(A, "document.activeElement.id"), redirected);
+      assert.ok(result.error && /focus/i.test(result.text), result.text);
+    }
+    assert.deepEqual(JSON.parse(await evaluate(A, "JSON.stringify([window.clicks,document.getElementById('second').value])")), [0, ""]);
+  });
+  await test("Tab may intentionally move focus within a trusted key sequence", async () => {
+    const { first } = await frameFields(A);
+    await ok(A, "tab_switch", { tabId: A.target });
+    await ok(A, "computer", { tabId: A.target, ref: first, action: "key", text: "Tab z" });
+    assert.equal(await evaluate(A, "document.getElementById('second').value"), "z");
+  });
+  await test("trusted typing follows focus into an open shadow root", async () => {
+    await frameFields(A);
+    await evaluate(A, `(()=>{const host=document.createElement("div"); host.id="host"; document.body.append(host);
+      host.attachShadow({mode:"open"}).innerHTML='<input aria-label="Shadow field">';return true;})()`);
+    const tabId = A.target;
+    const found = JSON.parse(await ok(A, "find", { tabId, query: "Shadow field" })).matches;
+    const ref = found.match(/\[(ref_\d+)\] textbox "Shadow field"/)?.[1];
+    assert.ok(ref, found);
+    await ok(A, "computer", { tabId, action: "type", ref, text: "shadow" });
+    assert.equal(await evaluate(A, "document.getElementById('host').shadowRoot.activeElement.value"), "shadow");
+  });
   async function lockedFields(session) {
     const tabId = session.target;
     await ok(session, "navigate", { tabId, url: `${origin}/locked`, waitUntil: "load" });
@@ -224,6 +264,13 @@ try {
     return refs;
   }
   const lockedState = session => evaluate(session, `JSON.stringify(Object.fromEntries([['main',document],['frame',document.querySelector('iframe').contentDocument]].map(([where,d])=>[where,{path:d.location.pathname,disabled:d.getElementById('disabled')?.value,readonly:d.getElementById('readonly')?.value,open:d.getElementById('open')?.value}])))`);
+  await test("type without a ref refuses a focused read-only field and preserves its value", async () => {
+    await lockedFields(A);
+    assert.equal(await evaluate(A, "document.getElementById('readonly').focus(); document.activeElement.id"), "readonly");
+    const result = await call(A, "computer", { tabId: A.target, action: "type", text: "-typed" });
+    assert.ok(result.error && /editable|read-only/i.test(result.text), result.text);
+    assert.equal(JSON.parse(await lockedState(A)).main.readonly, "readonly-main");
+  });
   await test("type with a ref to a disabled or read-only field is refused and the value is unchanged, in the main frame and in a frame", async () => {
     const refs = await lockedFields(A);
     const outcomes = {};
