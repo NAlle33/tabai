@@ -1,12 +1,14 @@
+import { randomUUID } from "node:crypto";
 import { lstatSync, readdirSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { atomicPrivateFile, isMissing, privateDirectory, readPrivateFile, withStoreLock } from "./private-storage";
 
-import type { RunRecord, RunStatus } from "../shared/run-record";
+import type { RunRecord, RunStatus, StepImage } from "../shared/run-record";
 export type { RunRecord } from "../shared/run-record";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_RECORD_BYTES = 256 * 1024;
+const MAX_STEP_BYTES = 32 * 1024 * 1024;
 const MAX_PNG_BYTES = 10 * 1024 * 1024;
 const PNG_HEADER = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const MAX_RECORDS = 1000;
@@ -42,8 +44,8 @@ function classification(value: unknown): void {
   }
 }
 
-function validateRecord(value: unknown): RunRecord {
-  object(value, ["runId", "startedAt", "durationMs", "status", "totalSteps", "completedSteps", "failedStep", "steps", "screenshot"]);
+export function validateRecord(value: unknown): RunRecord {
+  object(value, ["runId", "startedAt", "durationMs", "status", "totalSteps", "completedSteps", "failedStep", "steps", "screenshot", "imageSession", "imagesIncomplete"]);
   runId(value.runId);
   if (typeof value.startedAt !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.startedAt)
     || !Number.isFinite(Date.parse(value.startedAt)) || new Date(value.startedAt).toISOString() !== value.startedAt) throw new Error("Invalid run timestamp");
@@ -55,11 +57,15 @@ function validateRecord(value: unknown): RunRecord {
     integer(value.failedStep, value.totalSteps);
     if (value.failedStep < 1) throw new Error("Run step indices start at 1");
   }
+  if (value.imageSession !== undefined) runId(value.imageSession);
+  if (value.imagesIncomplete !== undefined && typeof value.imagesIncomplete !== "boolean") throw new Error("Invalid screenshot status");
   if (value.screenshot !== undefined && typeof value.screenshot !== "boolean") throw new Error("Invalid screenshot flag");
   if (!Array.isArray(value.steps) || value.steps.length > value.totalSteps) throw new Error("Invalid run steps");
   const indices = new Set<number>();
   for (const step of value.steps) {
-    object(step, ["index", "tool", "status", "durationMs", "stage", "error", "incidentId"]);
+    object(step, ["index", "tool", "status", "durationMs", "stage", "error", "incidentId", "images"]);
+    if (step.images !== undefined && (!Array.isArray(step.images) || step.images.length > 2
+      || step.images.some(side => side !== "before" && side !== "after"))) throw new Error("Invalid step images");
     integer(step.index, value.totalSteps);
     if (step.index < 1) throw new Error("Run step indices start at 1");
     if (indices.has(step.index)) throw new Error("Duplicate run step index");
@@ -97,7 +103,37 @@ function diagnose(file: string): void {
   console.error(`[Tabai history] Skipping unreadable or invalid run file: ${file}`);
 }
 
+/** Keep binary data out of both the model response and live status. Captures are
+ * best effort and bounded across the entire run, including failed actions. */
+export class StepScreenshots {
+  readonly images: (StepImage & { bytes: Buffer })[] = [];
+  incomplete = false;
+  private size = 0;
+
+  async capture(index: number, side: StepImage["side"], tabId: unknown,
+    call: (tool: string, args: Record<string, unknown>, timeout?: number) => Promise<unknown>) {
+    if (typeof tabId !== "number" || this.size >= MAX_STEP_BYTES) { this.incomplete = true; return; }
+    try {
+      const shot = await call("screenshot", { tabId, format: "png" }, 5000) as { mimeType: string; base64: string };
+      if (shot?.mimeType !== "image/png") throw new Error("Missing step screenshot");
+      const bytes = pngBytes(shot.base64);
+      this.size += bytes.length;
+      if (this.size <= MAX_STEP_BYTES) this.images.push({ index, side, bytes });
+      else this.incomplete = true;
+    } catch { this.incomplete = true; }
+  }
+}
+
+function imageFile(id: string, image: StepImage): string {
+  integer(image.index, 50);
+  if (!image.index || image.side !== "before" && image.side !== "after") throw new Error("Invalid step image");
+  return `${id}.${image.index}.${image.side}.png`;
+}
+
 export class RunHistory {
+  // A RunHistory belongs to one MCP process/session. Other sessions share
+  // diagnostic metadata, but cannot fetch its explicitly opted-in step images.
+  private readonly imageSession = randomUUID();
   private readonly dir: string;
   constructor(dir: string, private readonly limit = 100) {
     boundedCount(limit);
@@ -111,7 +147,12 @@ export class RunHistory {
     try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)); } catch {
       throw new Error(`Invalid run metadata JSON: ${id}`);
     }
-    const record = validateRecord(value);
+    const record = validateRecord(value) as RunRecord & { imageSession?: string };
+    if (record.imageSession !== this.imageSession) {
+      for (const step of record.steps) delete step.images;
+      delete record.imagesIncomplete;
+    }
+    delete record.imageSession;
     if (record.runId !== id) throw new Error("Run metadata ID does not match its filename");
     return record;
   }
@@ -148,23 +189,29 @@ export class RunHistory {
     // A crash between PNG publication and metadata publication leaves an
     // orphan. Saves/retention share a lock, so no writer owns an orphan here.
     for (const file of readdirSync(this.dir)) {
-      if (!file.endsWith(".png") || !UUID.test(file.slice(0, -4))) continue;
-      try { lstatSync(join(this.dir, `${file.slice(0, -4)}.json`)); } catch (error) {
+      const id = file.slice(0, 36);
+      if (!UUID.test(id) || !/^(?:\.(?:[1-9]|[1-4]\d|50)\.(?:before|after))?\.png$/.test(file.slice(36))) continue;
+      try { lstatSync(join(this.dir, `${id}.json`)); } catch (error) {
         if (!isMissing(error)) throw error;
         this.remove(file);
       }
     }
   }
 
-  async save(record: RunRecord, pngBase64?: string): Promise<void> {
+  async save(record: RunRecord, pngBase64?: string, captures?: StepScreenshots): Promise<void> {
     // Copy before the await: the caller cannot change paths/metadata mid-save.
     validateRecord(record);
     const png = pngBase64 === undefined ? undefined : pngBytes(pngBase64);
     if (png && record.status !== "failed") throw new Error("Screenshots may only be saved for failed runs");
     if (record.screenshot && !png) throw new Error("Screenshot metadata requires PNG bytes");
-    const serialized = JSON.stringify({ ...record, screenshot: !!png });
-    if (Buffer.byteLength(serialized) > MAX_RECORD_BYTES) throw new Error("Run metadata exceeds its size limit");
-    const stored = validateRecord(JSON.parse(serialized));
+    const stored = structuredClone({ ...record, screenshot: !!png }) as RunRecord & { imageSession?: string };
+    if (stored.imageSession || stored.steps.some(step => step.images) || stored.imagesIncomplete) throw new Error("Step metadata requires captured PNGs");
+    const images = captures?.images.map(image => ({ ...image, bytes: Buffer.from(image.bytes) })) ?? [];
+    if (captures) {
+      stored.imageSession = this.imageSession;
+      if (captures.incomplete) stored.imagesIncomplete = true;
+    }
+    if (Buffer.byteLength(JSON.stringify(stored)) > MAX_RECORD_BYTES) throw new Error("Run metadata exceeds its size limit");
     privateDirectory(this.dir);
     await withStoreLock(join(this.dir, ".history"), () => {
       const jsonFile = join(this.dir, `${stored.runId}.json`);
@@ -174,16 +221,32 @@ export class RunHistory {
       } catch (error) { if (!isMissing(error)) throw error; }
       const pngFile = join(this.dir, `${stored.runId}.png`);
       if (png) atomicPrivateFile(pngFile, png);
+      for (const image of images) {
+        const step = stored.steps.find(item => item.index === image.index);
+        if (!step) continue;
+        try {
+          validatePng(image.bytes);
+          atomicPrivateFile(join(this.dir, imageFile(stored.runId, image)), image.bytes);
+          (step.images ??= []).push(image.side);
+        } catch { stored.imagesIncomplete = true; }
+      }
+      const serialized = JSON.stringify(stored);
+      validateRecord(JSON.parse(serialized));
+      if (Buffer.byteLength(serialized) > MAX_RECORD_BYTES) throw new Error("Run metadata exceeds its size limit");
       try { atomicPrivateFile(jsonFile, serialized); } catch (error) {
         // A durability error can occur after rename committed the metadata.
         // Preserve its PNG whenever publication may already have succeeded.
-        if (png) {
+        if (png || images.length) {
           try { lstatSync(jsonFile); } catch (readError) {
-            if (isMissing(readError)) this.remove(`${stored.runId}.png`);
+            if (isMissing(readError)) {
+              if (png) this.remove(`${stored.runId}.png`);
+              for (const image of images) this.remove(imageFile(stored.runId, image));
+            }
           }
         }
         throw error;
       }
+      if (captures && stored.imagesIncomplete) captures.incomplete = true;
       this.prune();
     });
   }
@@ -202,12 +265,20 @@ export class RunHistory {
     return records.sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.runId.localeCompare(a.runId)).slice(0, limit);
   }
 
-  get(id: string): { record: RunRecord; pngBase64?: string } {
+  get(id: string, includeScreenshot = true, image?: StepImage): { record: RunRecord; pngBase64?: string } {
     runId(id);
     if (!privateDirectory(this.dir, false)) throw new Error("Run history does not exist");
     const record = this.read(id);
-    if (!record.screenshot) return { record };
-    const png = readPrivateFile(join(this.dir, `${id}.png`), MAX_PNG_BYTES);
+    if (!includeScreenshot || (!image && !record.screenshot)) return { record };
+    if (image && !record.steps.some(step => step.index === image.index && step.images?.includes(image.side))) {
+      throw new Error("Ingen sådan stegbild finns i den valda sessionen.");
+    }
+    let png: Buffer;
+    try { png = readPrivateFile(join(this.dir, image ? imageFile(id, image) : `${id}.png`), MAX_PNG_BYTES); }
+    catch (error) {
+      if (isMissing(error)) throw new Error("The saved screenshot is missing from run history.");
+      throw error;
+    }
     validatePng(png);
     return { record, pngBase64: png.toString("base64") };
   }

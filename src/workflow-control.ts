@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { PanelRun } from "../shared/control-panel";
 import { runWorkflow, type Action, type RunDeps } from "./tool-orchestration";
 import { workflowResponse } from "./workflow-report";
-import type { RunHistory } from "./run-history";
+import { type RunHistory, StepScreenshots } from "./run-history";
 
 /** In-memory observation/control only. Durable metadata remains owned by history. */
 export class WorkflowControl {
@@ -38,11 +38,14 @@ export class WorkflowControl {
     const finished = [...this.runs].filter(([, run]) => !["running", "stopping"].includes(run.state.status));
     for (const [id] of finished.slice(0, Math.max(0, finished.length - 20))) this.runs.delete(id);
     const done = (async () => {
+      const captures = deps.captureSteps ? new StepScreenshots() : undefined;
       const run = await runWorkflow(actions, {
-        ...deps, runId, shouldStop: () => entry.stop,
+        ...deps, runId,
+        observeImage: captures && ((index, side, tabId) => captures.capture(index, side, tabId, deps.call)),
+        shouldStop: () => entry.stop,
         onProgress: progress => Object.assign(entry.state, progress),
       });
-      const response = await workflowResponse(run, actions, { call: deps.call, history, captureOnError });
+      const response = await workflowResponse(run, actions, { call: deps.call, history, captureOnError, captures });
       Object.assign(entry.state, {
         status: run.status, durationMs: run.durationMs, completedSteps: run.completedSteps,
         failedStep: run.failedStep, steps: run.steps.map(({ error, actionState: _actionState, ...step }) => ({

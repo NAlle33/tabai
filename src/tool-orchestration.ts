@@ -38,9 +38,18 @@ export function stepTimeout(tool: string, args: Record<string, unknown>): number
 /** Image results inside a batch: metadata only. The base64 would otherwise land
  *  in the model context as TEXT (1–5 MB per screenshot) — call the screenshot
  *  tool directly for an image block. */
-export function summarizeBinary(result: unknown): unknown {
+export function summarizeBinary(result: unknown, step?: Action): unknown {
   if (!result || typeof result !== "object") return result;
   const r = result as { kind?: string; base64?: string; mimeType?: string; source?: string; frames?: number; [key: string]: unknown };
+  // Page data can have the same shape. Only the matching producer may turn a
+  // workflow result into a file or discard its payload.
+  if (step) {
+    const { tool, args } = step;
+    const image = tool === "screenshot" || tool === "screenshot_marked" || (tool === "computer" && args?.action === "screenshot");
+    const pdf = tool === "print_to_pdf";
+    const gif = tool === "gif_creator" && args?.action === "export";
+    if (!(image && r.kind === "image" || pdf && r.kind === "pdf" || gif && r.kind === "gif")) return result;
+  }
   if (r.kind === "image" && typeof r.base64 === "string") {
     return {
       kind: "image",
@@ -71,6 +80,8 @@ export function injectTabId(actions: Action[], tabId: number | undefined): Actio
 
 export interface RunDeps {
   runId?: string;
+  captureSteps?: boolean;
+  observeImage?: (index: number, side: "before" | "after", tabId: unknown) => Promise<void>;
   /** A panel stop is observed only BETWEEN complete steps, including expectations. */
   shouldStop?: () => boolean;
   onProgress?: (progress: { currentStep: number; tool?: string; tabId?: number; stage: string; completedSteps: number }) => void;
@@ -129,6 +140,21 @@ const pointerActions = new Set(["left_click", "right_click", "double_click", "tr
 const targetTools = new Set(["form_input", "select_option", "computer"]);
 const advancedTools = new Set(["resolve_target", "extract_table", "read_page_diff", "screenshot_marked"]);
 
+/** Resolve the host-owned check identically for preflight, recording and checkpoints.
+ * The stored action itself stays unchanged because its shape is part of the fingerprint. */
+export function actionExpectation(action: Action): Action["expect"] {
+  const nested = action.args?.expect;
+  if (nested === undefined) return action.expect;
+  if (action.expect !== undefined) throw new Error("Specify expect on the action or in args, not both");
+  if (action.tool === "computer" && ["screenshot", "wait"].includes(String(action.args?.action))) {
+    throw new Error("args.expect requires a computer input action, not screenshot or wait");
+  }
+  if (!["form_input", "fill_form", "select_option", "computer"].includes(action.tool)) {
+    throw new Error("args.expect requires an input action. Use step-level expect for other tools.");
+  }
+  return expectationSchema.parse(nested);
+}
+
 function parsedArgs(tool: string, args: object, deps: RunDeps): Record<string, unknown> {
   if (!BRIDGE_TOOLS.has(tool)) throw new Error(`Unknown or non-batchable tool: ${tool}`);
   const schema = deps.schemas.get(tool);
@@ -146,6 +172,48 @@ function assertResult(tool: string, result: unknown): void {
     throw new Error(String(outcome.error ?? outcome.note ?? outcome.reason ?? "tool reported failure"));
 }
 
+/** Parse all actions without any browser requests, dispatches or storage writes. */
+export function prepareWorkflow(actions: Action[], deps: RunDeps, enter?: (index: number) => void) {
+  if (!actions.length || actions.length > BATCH_MAX_STEPS) {
+    throw new Error(`Workflow needs 1-${BATCH_MAX_STEPS} steps`);
+  }
+  return actions.map((input, i) => {
+    enter?.(i);
+    const action = actionSchema.parse(input);
+    const args = action.args ?? {};
+    let parsed: Record<string, unknown>;
+    if (action.target) {
+      if (!targetTools.has(action.tool)) {
+        throw new Error("target is supported by form_input, select_option and computer pointer actions");
+      }
+      if (action.tool === "computer" && !pointerActions.has(String(args.action))) {
+        throw new Error("target needs a computer pointer action");
+      }
+      if (["ref", "documentId", "coordinate", "start_coordinate"].some((key) => args[key] !== undefined)) {
+        throw new Error("target cannot be mixed with ref, documentId or coordinates");
+      }
+      parsed = parsedArgs(action.tool, { ...args, ref: "ref_0", documentId: "pending-target" }, deps);
+      if (parsed.ref !== "ref_0" || parsed.documentId !== "pending-target") {
+        throw new Error("Tool schema does not preserve document-bound targets");
+      }
+      parsedArgs("resolve_target", { tabId: parsed.tabId, target: action.target }, deps);
+    } else {
+      parsed = parsedArgs(action.tool, args, deps);
+    }
+    let wait: Record<string, unknown> | undefined;
+    const expect = actionExpectation(action);
+    delete parsed.expect;
+    if (expect !== undefined) {
+      wait = parsedArgs("wait_for", { tabId: parsed.tabId, ...expect }, deps);
+      if (typeof parsed.tabId !== "number") {
+        throw new Error("expect requires a tabId on the action");
+      }
+    }
+    const page = action.tool === 'get_page_text' ? pageTextRequest(parsed) : undefined;
+    return { action, args: parsed, expect, wait, page };
+  });
+}
+
 /** Static errors anywhere in a workflow are caught before the first dispatch.
  * Dynamic lookup and observations are separate calls; only actions dispatch
  * once. A timeout, cancellation or failed observation never triggers replay. */
@@ -160,6 +228,10 @@ export async function runWorkflow(actions: Action[], deps: RunDeps): Promise<Wor
   let stage: Stage = "preflight";
   let actionState: WorkflowStep["actionState"] = "not-started";
   let stopped = false;
+  const observeImage = async (side: "before" | "after") => {
+    try { await deps.observeImage?.(index + 1, side, actions[index]?.args?.tabId); }
+    catch { /* Optional evidence cannot authorize or repeat any action. */ }
+  };
   let finishObservation: ((success: boolean) => Promise<void>) | undefined;
   const finishObserved = async (success: boolean) => {
     const finish = finishObservation; finishObservation = undefined;
@@ -180,51 +252,7 @@ export async function runWorkflow(actions: Action[], deps: RunDeps): Promise<Wor
   };
   try {
     checkCancellation();
-    if (!actions.length || actions.length > BATCH_MAX_STEPS) {
-      throw new Error(`Workflow needs 1-${BATCH_MAX_STEPS} steps`);
-    }
-    const prepared = actions.map((input, i) => {
-      index = i;
-      const action = actionSchema.parse(input);
-      const args = action.args ?? {};
-      let parsed: Record<string, unknown>;
-      if (action.target) {
-        if (!targetTools.has(action.tool)) {
-          throw new Error("target is supported by form_input, select_option and computer pointer actions");
-        }
-        if (action.tool === "computer" && !pointerActions.has(String(args.action))) {
-          throw new Error("target needs a computer pointer action");
-        }
-        if (["ref", "documentId", "coordinate", "start_coordinate"].some((key) => args[key] !== undefined)) {
-          throw new Error("target cannot be mixed with ref, documentId or coordinates");
-        }
-        parsed = parsedArgs(action.tool, { ...args, ref: "ref_0", documentId: "pending-target" }, deps);
-        if (parsed.ref !== "ref_0" || parsed.documentId !== "pending-target") {
-          throw new Error("Tool schema does not preserve document-bound targets");
-        }
-        parsedArgs("resolve_target", { tabId: parsed.tabId, target: action.target }, deps);
-      } else {
-        parsed = parsedArgs(action.tool, args, deps);
-      }
-      let wait: Record<string, unknown> | undefined;
-      if (action.expect !== undefined && parsed.expect !== undefined) {
-        throw new Error("Specify expect on the action or in args, not both");
-      }
-      if (parsed.expect !== undefined && action.tool === "computer" && ["screenshot", "wait"].includes(String(parsed.action))) {
-        throw new Error("args.expect requires a computer input action, not screenshot or wait");
-      }
-      const declaredExpectation = action.expect ?? parsed.expect;
-      delete parsed.expect;
-      if (declaredExpectation !== undefined) {
-        const expect = expectationSchema.parse(declaredExpectation);
-        wait = parsedArgs("wait_for", { tabId: parsed.tabId, ...expect }, deps);
-        if (typeof parsed.tabId !== "number") {
-          throw new Error("expect requires a tabId on the action");
-        }
-      }
-      const page = action.tool === 'get_page_text' ? pageTextRequest(parsed) : undefined;
-      return { action, args: parsed, wait, page };
-    });
+    const prepared = prepareWorkflow(actions, deps, i => { index = i; });
     index = 0;
     const pointer = prepared.some(({ action, args }) => action.tool === "computer" && args.pointerMode === "browser");
     const advanced = pointer || prepared.some(({ action, args, wait }) => action.target || wait ||
@@ -245,12 +273,20 @@ export async function runWorkflow(actions: Action[], deps: RunDeps): Promise<Wor
       stage = "resolve";
       progress();
       const preparedAction = prepared[index];
-      const { action, wait } = preparedAction;
+      const { action, expect, wait } = preparedAction;
       let { args } = preparedAction;
       checkCancellation();
       if (deps.shouldStop?.()) {
         stopped = true;
         throw new Error("Stopped before the next step; completed actions remain applied");
+      }
+      if (deps.observeImage) {
+        await observeImage("before");
+        checkCancellation();
+        if (deps.shouldStop?.()) {
+          stopped = true;
+          throw new Error("Stopped before dispatch; completed actions remain applied");
+        }
       }
       if (action.target) {
         const target = await deps.call("resolve_target", { tabId: args.tabId, target: action.target }) as { ref?: unknown; documentId?: unknown };
@@ -264,8 +300,7 @@ export async function runWorkflow(actions: Action[], deps: RunDeps): Promise<Wor
       checkCancellation();
       stage = "dispatch";
       progress();
-      try { finishObservation = await deps.observeStep?.({ ...action, args,
-        ...(action.expect ?? action.args?.expect ? { expect: (action.expect ?? action.args?.expect) as Action['expect'] } : {}) }); }
+      try { finishObservation = await deps.observeStep?.({ ...action, args, ...(expect ? { expect } : {}) }); }
       catch { /* optional recording cannot authorize or replay a dispatch */ }
       await deps.beforeDispatch?.(index);
       checkCancellation();
@@ -283,9 +318,14 @@ export async function runWorkflow(actions: Action[], deps: RunDeps): Promise<Wor
         checkCancellation();
       }
       stage = "artifact";
-      const summary = summarizeBinary(result);
+      const summary = summarizeBinary(result, { tool: action.tool, args });
       await deps.afterStep?.(index);
       await finishObserved(true);
+      if (deps.observeImage) {
+        checkCancellation();
+        await observeImage("after");
+        checkCancellation();
+      }
       run.results.push({ tool: action.tool, ok: true, result: summary });
       run.steps.push({ index: index + 1, tool: action.tool, status: "succeeded", durationMs: Date.now() - stepStarted, stage: "complete", actionState });
       run.completedSteps++;
@@ -296,6 +336,7 @@ export async function runWorkflow(actions: Action[], deps: RunDeps): Promise<Wor
   } catch (error) {
     await finishObserved(false);
     run.status = deps.signal?.aborted || stopped ? "cancelled" : "failed";
+    if (run.status === "failed" && stage !== "preflight" && deps.observeImage) await observeImage("after");
     const message = error instanceof Error ? error.message : String(error);
     if (stage === "dispatch" && ["LOOP_DETECTED", "LOOP_GUARD_CAPACITY", "FILE_REFUSED"].includes(String((error as { code?: unknown })?.code))) actionState = "not-started";
     const tool = actions[index]?.tool ?? "workflow";

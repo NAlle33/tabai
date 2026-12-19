@@ -1,3 +1,4 @@
+import { browserStartTools } from "./browser-start-tools";
 import { type McpServer, type ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod";
@@ -8,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { BATCH_MAX_STEPS, guardLocalFiles } from "./tool-orchestration";
+import { stepImageSchema } from "../shared/control-panel";
 import { actionSchema, expectationSchema, parametersSchema, recipeSchema, scalarSchema, targetSchema } from "../shared/workflow-schema";
 import { saveGif, savePdf } from "./artifact-store";
 import { bridgeTimeoutFor } from "./tool-timeouts";
@@ -107,11 +109,11 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
     return { ...asText(value), ...(failed ? { isError: true } : {}) };
   }
 
-  const { executeWorkflow, startRecipe, recording } = createServerWorkflows({ ...deps, bridge, schemas: TOOL_SCHEMAS });
+  const { executeWorkflow, startRecipe, recording, previewOwned } = createServerWorkflows({ ...deps, bridge, schemas: TOOL_SCHEMAS });
 
   registerTool('recipe_record', {
     title: 'Record a reusable web workflow',
-    description: 'Explicitly opt in to recording Tabai tool steps in one owned tab. Start only when the session is idle, then use navigate, form_input, select_option, tab_reload and document-bound computer pointer actions (resolve_target then pass both ref and documentId, or workflow target); browser pointerMode is also supported. Waits can declare outcomes. Arbitrary JavaScript, focused keyboard input, coordinates, unbound synthetic pointer actions and unsupported mutations block saving rather than silently creating a partial recipe. Secret field values become required parameters without defaults, named with the reserved prefix secret_ that the review keeps. Stop then review targets, parameters and a declarative outcome check for every step in the Recept panel before saving. Drafts stay in this MCP process memory and are lost on process exit. Recording never repeats an action. status returns metadata only; discard removes the draft. This does not record manual browser gestures.',
+    description: 'Explicitly opt in to recording Tabai tool steps in one owned tab. Start only when the session is idle, then use navigate, form_input, select_option, tab_reload and document-bound computer pointer actions (resolve_target then pass both ref and documentId, or workflow target); browser pointerMode is also supported. Waits can declare outcomes. Arbitrary JavaScript, focused keyboard input, coordinates, unbound synthetic pointer actions and unsupported mutations block saving rather than silently creating a partial recipe. Secret field values become required parameters without defaults, named with the reserved prefix secret_ that the review keeps. Stop then review targets, parameters and a declarative outcome check for every step in the Recept panel before saving. Drafts stay in this MCP process memory and are lost on process exit. Recording never repeats an action. status returns metadata only; discard removes the draft. Only the panel can separately opt in to and finish manual click/form recording. Calling stop on such a draft blocks saving it.',
     inputSchema: { action: z.enum(['start', 'status', 'stop', 'discard']), tabId: z.number().int().nonnegative().optional(), recordingId: uuidSchema.optional() },
   }, async args => {
     if (args.action === 'status') return asText(recording.status());
@@ -126,21 +128,7 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
 
   registerTool(
     "tabs_context_mcp",
-    {
-      title: "Get MCP tab context",
-      description:
-        "Get the tab IDs in the MCP-owned tab group. CALL THIS FIRST in a session. Pass createIfEmpty=true to create a background window + tab group without taking focus if none exists yet. An explicit createWindowId instead creates a new owned tab/group in that existing normal window; it never adopts user tabs or moves an existing group. Tools address tabs by tabId; switching is unnecessary for ordinary background work. Use tab_switch with bringToFront=true only when showing the window is needed. Only tabs in this group can be controlled by the other tools.",
-      inputSchema: {
-        createIfEmpty: z
-          .boolean()
-          .optional()
-          .describe("Create a background window + MCP tab group if none exists"),
-        createWindowId: z.number().int().nonnegative().optional()
-          .describe("Create the new owned group in this existing Chrome window. Requires createIfEmpty; never adopts existing tabs or moves a live group."),
-        incognito: z.boolean().optional()
-          .describe("Create the new group in a separate background incognito window, without the user's normal sign-ins. Requires createIfEmpty and the user's \"Allow in Incognito\" setting for Tabai (otherwise INCOGNITO_UNAVAILABLE); cannot be combined with createWindowId."),
-      },
-    },
+    browserStartTools.tabs_context_mcp,
     async (args) => asText(await bridge.call("tabs_context_mcp", args)),
   );
 
@@ -203,21 +191,7 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
 
   registerTool(
     "navigate",
-    {
-      title: "Navigate a tab",
-      description:
-        'Navigate a tab to a URL (defaults to https:// if no scheme). Use "back" or "forward" to traverse one adjacent history entry, including entries created by tool clicks or pushState; history traversal uses the debugger tier. Waits for page load and, by default, network idle.',
-      inputSchema: {
-        url: z
-          .string()
-          .describe('URL to load, or "back" / "forward" for history'),
-        tabId: z.number().describe("Target tab ID (must be in the MCP group)"),
-        waitUntil: z
-          .enum(["load", "networkIdle"])
-          .optional()
-          .describe("When to consider navigation done (default networkIdle)"),
-      },
-    },
+    browserStartTools.navigate,
     // ~30s internal budget (load wait + network idle) — give the bridge headroom
     // so the friendly "did not reach complete" payload survives the timeout.
     async (args) => asText(await bridge.call("navigate", args, bridgeTimeoutFor("direct", "navigate", args))),
@@ -261,22 +235,7 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
 
   registerTool(
     "read_page",
-    {
-      title: "Read page elements",
-      description:
-        "List elements on the page as `[ref_N] role \"name\"` lines. Each opaque ref identifies the original node in its document and can be passed unchanged to form_input or computer (ref). Stale or duplicated refs fail; read again after navigation or node replacement. Default filter 'interactive' (buttons/links/inputs); use 'all' for a broader dump. Refs come from the most recent read_page/find call.",
-      inputSchema: {
-        tabId: z.number().describe("Target tab ID (must be in the MCP group)"),
-        filter: z
-          .enum(["interactive", "all"])
-          .optional()
-          .describe("interactive (default) or all"),
-        maxResults: z.number().int().min(1).max(1000).optional().describe("Max elements (default 200, max 1000)"),
-        maxChars: z.number().int().min(100).max(100_000).optional().describe("Max output chars (default 12000)"),
-        compact: z.boolean().optional().describe("Prioritize useful content, deduplicate text and retain actionable refs"),
-        frameId: z.number().int().nonnegative().optional().describe("Compact mode: limit to a frame"),
-      },
-    },
+    browserStartTools.read_page,
     async (args) => asText(await bridge.call("read_page", args)),
   );
 
@@ -561,9 +520,10 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
       inputSchema: {
         actions: z.array(actionSchema).min(1).max(BATCH_MAX_STEPS),
         captureOnError: z.boolean().optional(),
+        captureSteps: z.boolean().optional().describe("Explicit opt-in to unredacted before/after PNGs in local history, readable only in this MCP session"),
       },
     },
-    async (args, extra) => executeWorkflow(args.actions, extra.signal, args.captureOnError),
+    async (args, extra) => executeWorkflow(args, extra.signal),
   );
 
   registerTool(
@@ -642,21 +602,32 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
     }))),
   );
 
+  // Older servers discard unknown arguments. A separate read-only tool keeps
+  // a preview sent to an old server from ever turning into an actual run.
+  registerTool("recipe_preview", {
+    title: "Preview a saved recipe",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    description: "Validate parameters and step schemas, check tab ownership and list the planned actions, targets and outcome checks. Never dispatches recipe steps or page code, claims a checkpoint or writes history. Actual target matches are checked during execution.",
+    inputSchema: { name: z.string().min(1).max(120), tabId: z.number().int().nonnegative(),
+      parameters: z.record(z.string(), scalarSchema).optional(), resumable: z.boolean().optional(), resumeId: uuidSchema.optional() },
+  }, async args => asText(await previewOwned(args.name, args.parameters, args.tabId, args.resumable, args.resumeId)));
+
   registerTool(
     "recipe_run",
     {
       title: "Run a saved recipe",
-      description: "Run a recipe with typed parameters and optional default tabId. Fresh targets and expectations never retry actions. resumable=true requires an explicit single owned tab, fresh targets instead of stored refs/coordinates, and declarative expectations. Durable intent blocks resume after ambiguous dispatch. Returns resumeId in structuredContent once a step has been dispatched (a run that ended before its first step has nothing to resume and returns none); recipe_resume continues only from a verified checkpoint. If the final checkpoint write fails, the run's result is still returned, with checkpointError. History stores metadata; captureOnError opts into a failure PNG.",
+      description: "Run a recipe with typed parameters and optional default tabId. For a preview use recipe_preview instead. Fresh targets and expectations never retry actions. resumable=true requires an explicit single owned tab, fresh targets instead of stored refs/coordinates, and declarative expectations. Durable intent blocks resume after ambiguous dispatch. Returns resumeId in structuredContent once a step has been dispatched (a run that ended before its first step has nothing to resume and returns none); recipe_resume continues only from a verified checkpoint. If the final checkpoint write fails, the run's result is still returned, with checkpointError. History stores metadata; captureOnError opts into a failure PNG.",
       inputSchema: {
         name: z.string(),
         tabId: z.number().optional(),
         parameters: z.record(z.string(), scalarSchema).optional(),
         captureOnError: z.boolean().optional(),
+        captureSteps: z.boolean().optional().describe("Explicit opt-in to unredacted before/after PNGs in local history, readable only in this MCP session"),
         resumable: z.boolean().optional(),
       },
     },
     async (args, extra) => {
-      return (await startRecipe(args.name, args.parameters, args.tabId, extra.signal, args.captureOnError, args.resumable)).done;
+      return (await startRecipe(args, extra.signal)).done;
     },
   );
 
@@ -664,8 +635,8 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
     title: "Resume a verified recipe checkpoint",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     description: "Continue remaining steps without replaying the verified prefix. Supply the same recipe/parameters and a currently owned tab. Verifies the saved URL fingerprint and declarative expectation before dispatch. Blocks changed inputs, active owners, missing checkpoints and ambiguous actions. Use recipe_checkpoints to discover IDs; inspect blocked actions manually.",
-    inputSchema: { resumeId: uuidSchema, name: z.string().min(1).max(120), tabId: z.number().int().nonnegative(), parameters: z.record(z.string(), scalarSchema).optional() },
-  }, async (args, extra) => (await startRecipe(args.name, args.parameters, args.tabId, extra.signal, false, true, args.resumeId)).done);
+    inputSchema: { captureSteps: z.boolean().optional().describe("Opt in to unredacted before/after PNGs for remaining steps only"), resumeId: uuidSchema, name: z.string().min(1).max(120), tabId: z.number().int().nonnegative(), parameters: z.record(z.string(), scalarSchema).optional() },
+  }, async (args, extra) => (await startRecipe(args, extra.signal)).done);
 
   registerTool("recipe_checkpoints", {
     title: "List durable recipe checkpoints",
@@ -690,13 +661,15 @@ export function registerCatalog(server: McpServer, deps: CatalogDeps): void {
         runId: uuidSchema.optional(),
         limit: z.number().int().min(1).max(100).optional(),
         includeScreenshot: z.boolean().optional(),
+        image: stepImageSchema.optional().describe("With runId, fetch a captureSteps PNG by 1-based step index and side, before or after. Only the original session can read it."),
       },
     },
     async (args) => {
+      if (args.image && !args.runId) throw new Error("image requires runId");
       if (!args.runId) return asText(history.list(args.limit));
-      const saved = history.get(args.runId);
+      const saved = history.get(args.runId, args.includeScreenshot === true || !!args.image, args.image);
       const content: Array<{type:"text";text:string} | {type:"image";data:string;mimeType:string}> = asText(saved.record).content;
-      if (args.includeScreenshot && saved.pngBase64) content.push({ type: "image", data: saved.pngBase64, mimeType: "image/png" });
+      if (saved.pngBase64) content.push({ type: "image", data: saved.pngBase64, mimeType: "image/png" });
       return { content };
     },
   );

@@ -1,0 +1,25 @@
+#recipe-preview {
+  margin-block: 12px;
+  padding: 12px;
+  border: 1px solid currentColor;
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+#recipe-preview .steps li { margin-block: 10px; }
+#recipe-preview button, #history-list .step-image {
+  display: inline-block;
+  margin: 4px 6px 4px 0;
+  max-width: 100%;
+  white-space: normal;
+}
+#compatibility { margin-block: 12px; }
+#compatibility dl {
+  margin-block: 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+#compatibility dt { font-weight: 600; }
+#compatibility dd { margin: 0; }
+#compatibility dd span { display: block; font-size: .9em; }

@@ -8,7 +8,9 @@ import { recipeActions, type Recipe } from "../shared/workflow-schema";
 import { MIN_EXTENSION_VERSION, compareVersions } from "../shared/protocol";
 import { collectHealth, panelDiagnostics } from "./health";
 import type { RecipeCheckpoints } from "./recipe-checkpoints";
-import { startCheckpointRecipe } from "./recipe-execution";
+import { fingerprint } from "./recipe-checkpoints";
+import { previewRecipe, RecipeRepairs } from "./recipe-preview";
+import { checkpointFingerprint, startCheckpointRecipe } from "./recipe-execution";
 import { PANEL_IMAGE_CHUNK_CHARS } from "../shared/panel-image";
 import type { PanelStore } from "../shared/control-panel";
 import { RecipeRecording } from './recipe-recording';
@@ -23,13 +25,24 @@ export interface ServerWorkflowDeps {
   serverVersion: string;
 }
 
+interface CaptureOptions { captureSteps?: boolean; captureOnError?: boolean }
+interface RecipeRequest extends CaptureOptions {
+  name: string;
+  tabId?: number;
+  parameters?: Record<string, unknown>;
+  resumable?: boolean;
+  resumeId?: string;
+  revision?: string;
+}
+
 /** Compose workflow and panel services over the server-owned instances. */
 export function createServerWorkflows({ bridge, recipes, history, workflows, checkpoints, schemas: TOOL_SCHEMAS, serverVersion: SERVER_VERSION }: ServerWorkflowDeps) {
   const recording = new RecipeRecording((tool, args, timeout) => bridge.call(tool, args, timeout), recipes);
-  function runDeps(signal?: AbortSignal) {
+  const repairs = new RecipeRepairs(recipes, (tool, args, timeout) => bridge.call(tool, args, timeout));
+  function runDeps(signal?: AbortSignal, captureSteps = false) {
     const call = (tool: string, args: Record<string, unknown>, timeoutMs?: number) => bridge.call(tool, args, timeoutMs);
     return {
-      call, schemas: TOOL_SCHEMAS, signal,
+      call, schemas: TOOL_SCHEMAS, signal, captureSteps,
       observeStep: (action: Action) => recording.before(action),
       ensureCapabilities: async () => {
         const health = await bridge.call("health", {}) as { extVersion?: string };
@@ -38,24 +51,51 @@ export function createServerWorkflows({ bridge, recipes, history, workflows, che
       },
     };
   }
-  function startWorkflow(actions: Action[], signal?: AbortSignal, captureOnError = false, name = "Arbetsflöde") {
-    return workflows.start(actions, runDeps(signal), history, name, captureOnError);
+  async function executeWorkflow(options: CaptureOptions & { actions: Action[] }, signal?: AbortSignal) {
+    return workflows.start(options.actions, runDeps(signal, options.captureSteps), history, "Arbetsflöde", options.captureOnError).done;
   }
 
-  async function executeWorkflow(actions: Action[], signal?: AbortSignal, captureOnError = false, name?: string) {
-    return startWorkflow(actions, signal, captureOnError, name).done;
-  }
-
-  function prepareRecipe(name: string, parameters?: Record<string, unknown>, tabId?: number) {
+  function storedRecipe(name: string, revision?: string) {
     const stored = recipes.load();
     if (!Object.hasOwn(stored, name)) throw new Error(`No recipe named "${name}"`);
-    return injectTabId(recipeActions(stored[name], parameters), tabId);
+    if (revision && fingerprint(stored[name]) !== revision) throw new Error("Receptet har ändrats. Förhandsgranska igen innan du startar.");
+    return stored[name];
   }
-  async function startRecipe(name: string, parameters?: Record<string, unknown>, tabId?: number, signal?: AbortSignal, captureOnError = false, resumable = false, resumeId?: string) {
-    const actions = prepareRecipe(name, parameters, tabId);
-    if (!resumable && !resumeId) return startWorkflow(actions, signal, captureOnError, name);
+  function prepareRecipe(name: string, parameters?: Record<string, unknown>, tabId?: number, revision?: string) {
+    return injectTabId(recipeActions(storedRecipe(name, revision), parameters), tabId);
+  }
+  function preview(name: string, parameters?: Record<string, unknown>, tabId?: number, resumable?: boolean, resumeId?: string) {
+    const recipe = storedRecipe(name);
+    const actions = injectTabId(recipeActions(recipe, parameters), tabId);
+    let skipped = 0;
+    if (resumable || resumeId) {
+      if (!checkpoints || tabId === undefined) throw new Error("Välj en flik för kontrollpunkterna.");
+      const hash = checkpointFingerprint(actions, tabId);
+      if (resumeId) {
+        const check = checkpoints.get(resumeId);
+        if (check.name !== name || check.fingerprint !== hash || !checkpoints.list().some(item => item.resumeId === resumeId && item.resumable))
+          throw new Error("Kontrollpunkten eller parametrarna har ändrats. Kontrollera körningen.");
+        skipped = check.cursor;
+      }
+    }
+    return previewRecipe(recipe, actions, runDeps(), skipped);
+  }
+  async function previewOwned(name: string, parameters: Record<string, unknown> | undefined, tabId: number, resumable?: boolean, resumeId?: string) {
+    const result = preview(name, parameters, tabId, resumable, resumeId);
+    const context = await bridge.call("tabs_context_mcp", {}, 3000) as { tabs?: Array<{ tabId: number }> };
+    const owned = new Set(context.tabs?.map(tab => tab.tabId));
+    if (!owned.has(tabId) || result.steps.some(step => step.tabId !== undefined && !owned.has(step.tabId)))
+      throw new Error("Fliken tillhör inte den valda sessionen. Inget har körts.");
+    return result;
+  }
+
+  async function startRecipe(request: RecipeRequest, signal?: AbortSignal) {
+    const { name, parameters, tabId, revision, resumable, resumeId, captureOnError, captureSteps } = request;
+    const actions = prepareRecipe(name, parameters, tabId, revision);
+    const deps = runDeps(signal, captureSteps);
+    if (!resumable && !resumeId) return workflows.start(actions, deps, history, name, captureOnError);
     if (!checkpoints || !Number.isSafeInteger(tabId) || tabId! < 0) throw new Error("Resumable recipes require checkpoint storage and an explicit owned tabId");
-    return startCheckpointRecipe({ store: checkpoints, workflows, history, deps: runDeps(signal), actions, tabId: tabId!, name, resumeId, captureOnError });
+    return startCheckpointRecipe({ store: checkpoints, workflows, history, deps, actions, tabId: tabId!, name, resumeId, captureOnError });
   }
 
   let panelStarting = false;
@@ -76,9 +116,10 @@ export function createServerWorkflows({ bridge, recipes, history, workflows, che
       }
       case 'recording-start':
         if (panelStarting || workflows.busy || bridge.activity().calls.length) throw new Error('Vänta tills sessionens pågående steg har avslutats.');
-        return recording.start(command.tabId);
+        return recording.start(command.tabId, command.manual);
+      case 'recording-gesture': return recording.gesture(command.recordingId, command.tabId, command.sequence, command.gesture);
       case 'recording-draft': return recording.draft();
-      case 'recording-stop': return recording.stop(command.recordingId);
+      case 'recording-stop': return recording.stop(command.recordingId, command.manualCount);
       case 'recording-discard': return recording.discard(command.recordingId);
       case 'recording-save': return recording.save(command.review);
       case "recipes": {
@@ -91,7 +132,7 @@ export function createServerWorkflows({ bridge, recipes, history, workflows, che
       }
       case "history": return history.list(100);
       case "history-image": {
-        const { pngBase64 } = history.get(command.runId);
+        const { pngBase64 } = history.get(command.runId, true, command.image);
         if (!pngBase64) throw new Error("Ingen sparad felbild finns kvar för körningen.");
         if (command.offset >= pngBase64.length || command.offset % 4) throw new Error("Ogiltig bildposition.");
         return { mimeType: "image/png", offset: command.offset, total: pngBase64.length,
@@ -103,6 +144,14 @@ export function createServerWorkflows({ bridge, recipes, history, workflows, che
       }
       case "stop": return { requested: workflows.stop(command.runId) };
       case "continue-loop": return { continued: bridge.loopGuard?.continue(command.tabId, command.pauseId) ?? false };
+      case "recipe-suggest":
+      case "recipe-apply":
+        if (panelStarting || workflows.busy || bridge.activity().calls.length) throw new Error("Vänta tills sessionen är ledig.");
+        return command.action === "recipe-suggest"
+          ? repairs.suggest(command.name, command.revision, command.index, command.tabId)
+          : repairs.apply(command.suggestionId);
+      case "preview":
+        return previewOwned(command.name, command.parameters, command.tabId, command.resumable, command.resumeId);
       case "resume":
       case "start": {
         if (panelStarting || workflows.busy || bridge.activity().calls.length) throw new Error("Sessionen arbetar redan. Vänta tills den är redo.");
@@ -110,8 +159,7 @@ export function createServerWorkflows({ bridge, recipes, history, workflows, che
         try {
           const context = await bridge.call("tabs_context_mcp", {}) as { tabs?: Array<{ tabId: number }> };
           if (!context.tabs?.some(tab => tab.tabId === command.tabId)) throw new Error("Fliken tillhör inte längre sessionen. Välj en aktuell flik.");
-          const run = await startRecipe(command.name, command.parameters, command.tabId, undefined, false,
-            command.action === "start" && command.resumable, command.action === "resume" ? command.resumeId : undefined);
+          const run = await startRecipe(command);
           // The start ACK is immediate. Polling observes the original execution;
           // neither closing the panel nor losing its response dispatches it again.
           void run.done.catch(() => {});
@@ -122,5 +170,5 @@ export function createServerWorkflows({ bridge, recipes, history, workflows, che
     }
   });
 
-  return { executeWorkflow, prepareRecipe, startRecipe, recording };
+  return { executeWorkflow, prepareRecipe, startRecipe, recording, previewOwned };
 }

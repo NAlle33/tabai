@@ -1,5 +1,5 @@
 import type { PanelRun, PanelSnapshot, PanelLoopPause, PanelStore } from "../../shared/control-panel";
-import type { RunRecord } from "../../shared/run-record";
+import type { RunRecord, StepImage } from "../../shared/run-record";
 
 const storeNames: Record<PanelStore, string> = { checkpoints: "kontrollpunkter", incidents: "timeoutpaket" };
 
@@ -83,7 +83,7 @@ function renderRun(run: PanelRun, tabName: (id?: number) => string, stopButton: 
 }
 
 
-export interface DebugActions { image: (runId: string) => void; incident: (incidentId: string) => void }
+export interface DebugActions { image: (runId: string, image?: StepImage) => void; incident: (incidentId: string) => void }
 function debugButton(label: string, action: () => void, focusKey?: string) {
   const button = node("button", label); button.type = "button";
   if (focusKey) button.dataset.focusKey = focusKey;
@@ -107,6 +107,11 @@ export function renderHistoryRecord(record: RunRecord, debug?: DebugActions) {
     ));
     list.append(item);
     if (step.error) item.append(node("span", `Felklass: ${step.error}`, "step-detail"));
+    if (debug) for (const side of step.images ?? []) {
+      const image = debugButton(side === "before" ? "Visa före" : "Visa efter", () => debug.image(record.runId, { index: step.index, side }));
+      image.className = "step-image";
+      item.append(image);
+    }
     if (step.incidentId && debug) item.append(debugButton("Visa stegets timeoutpaket", () => debug.incident(step.incidentId!)));
   }
   details.append(
@@ -118,6 +123,7 @@ export function renderHistoryRecord(record: RunRecord, debug?: DebugActions) {
     ),
     list,
   );
+  if (record.imagesIncomplete) details.append(node("p", "Vissa stegbilder saknas. Körningens resultat påverkas inte.", "notice"));
   if (record.screenshot) {
     if (debug) details.append(debugButton("Visa sparad felbild", () => debug.image(record.runId)));
     else details.append(node("p", "Starta om MCP-servern med aktuell build för att visa den sparade felbilden här.", "muted"));

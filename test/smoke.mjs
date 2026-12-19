@@ -56,8 +56,10 @@ try {
   const { tools } = await client.listTools();
   console.log(`tools (${tools.length}):`, tools.map((t) => t.name).join(", "));
   const listed = new Set(tools.map((t) => t.name));
-  const orchestrated = ["browser_batch", "upload_image", "recipe_save", "recipe_list", "recipe_run"];
+  const orchestrated = ["browser_batch", "upload_image", "recipe_save", "recipe_list", "recipe_record", "recipe_preview",
+    "recipe_run", "recipe_checkpoints", "recipe_resume", "run_history", "timeout_incidents"];
   for (const name of [...EXTENSION_TOOLS, ...orchestrated]) assert.ok(listed.has(name), `tool ${name} is no longer listed`);
+  assert.equal(tools.find(tool => tool.name === "recipe_preview").annotations.readOnlyHint, true);
   console.log(`all ${EXTENSION_TOOLS.length + orchestrated.length} tools still listed ✓`);
   for (const name of ["wait_for", "download"]) {
     assert.equal(tools.find(t => t.name === name)?.inputSchema.properties.timeoutMs.maximum, 270000);

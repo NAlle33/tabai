@@ -32,6 +32,7 @@ const schemas = new Map([
   ["computer", z.object({ action: z.string(), tabId: z.number(), repeat: z.number().int().min(1).max(200).optional(),
     pointerMode: z.enum(["synthetic", "browser"]).optional(), coordinate: z.array(z.number()).optional() })],
   ["screenshot", z.object({ tabId: z.number() })],
+  ["screenshot_marked", z.object({ tabId: z.number() })],
   ["print_to_pdf", z.object({ tabId: z.number() })],
   ["gif_creator", z.object({ action: z.string(), tabId: z.number() })],
   ["tabs_create_mcp", z.object({})],
@@ -93,6 +94,28 @@ const run = (actions, opts = {}) => {
     JSON.stringify(res),
   );
   check("JSON of the step has no base64 payload", !JSON.stringify(r).includes(b64));
+  for (const step of [
+    { tool: "computer", args: { action: "screenshot", tabId: 1 } },
+    { tool: "screenshot_marked", args: { tabId: 1 } },
+  ]) {
+    const [image] = await run([step], { reply: () => ({ kind: "image", base64: b64, mimeType: "image/png",
+      ...(step.tool === "screenshot_marked" ? { targets: [{ number: 1 }] } : {}) }) });
+    check(`${step.tool} image is summarized`, image.ok && !("base64" in image.result) && image.result.bytes === 13
+      && (step.tool !== "screenshot_marked" || image.result.targets[0].number === 1));
+  }
+}
+{
+  for (const kind of ["pdf", "gif", "image"]) {
+    const value = { kind, base64: "eA==", title: "Exempel" };
+    const [result] = await run([{ tool: "javascript_tool", args: { tabId: 1, text: `(${JSON.stringify(value)})` } }], { reply: () => value });
+    check(`page data resembling ${kind} stays intact`, result.ok && result.result === value);
+  }
+  for (const [tool, action, kind] of [["gif_creator", "stop_recording", "gif"], ["computer", "key", "image"], ["screenshot", undefined, "pdf"]]) {
+    const value = { kind, base64: "eA==" };
+    const [result] = await run([{ tool, args: { tabId: 1, action } }], { reply: () => value });
+    check(`${tool} ${action ?? ""} cannot convert unexpected ${kind} data`, result.ok && result.result === value);
+  }
+  check("ordinary data creates no artifact files", !existsSync(join(configDir, "pdfs")) && !existsSync(join(configDir, "gifs")));
 }
 // 6. pdf / gif results are saved under the (temp) config dir; the path is returned.
 {

@@ -135,6 +135,69 @@ try {
   await call(a, 'recipe_record', { action: 'discard', recordingId: uploadRecording.recordingId });
   console.log('Recording live: opt-in panel, session isolation, secret binding, batch capture, review/save, narrow layout, fresh-tab parameter replay and exactly one submission PASS');
 
+  // Native input on the owned tab reaches the isolated listener. A script's
+  // synthetic click and a foreign tab cannot add steps to this recording.
+  await observer.rpc('Target.activateTarget', { targetId });
+  // The account poll can clear the checkbox lock before it receives the idle session.
+  await until(() => ui(`!document.querySelector('[name=recording-manual]').disabled &&
+    [...document.querySelector('[name=recording-tab]').options].some(o=>o.value==='${a.tabId}') &&
+    [...document.querySelectorAll('#recording-root button')].some(b=>b.textContent==='Börja spela in' && !b.disabled && b.getClientRects().length)`), 'idle session and owned tab after discard');
+  await ui(`document.querySelector('[name=recording-tab]').value='${a.tabId}';document.querySelector('[name=recording-tab]').dispatchEvent(new Event('change'));document.querySelector('[name=recording-manual]').click()`);
+  await button('Börja spela in');
+  await until(() => ui(`document.querySelector('#recording-root').textContent.includes('Spelar in egna') && [...document.querySelectorAll('#recording-root button')].some(b=>b.textContent==='Stoppa och granska'&&!b.disabled)`), 'manual recorder attached');
+  const manual = await call(a, 'recipe_record', { action: 'status' });
+  assert.equal(manual.manual, true);
+  assert.equal((await command({ action: 'recording-gesture', sessionId: a.id, tabId: b.tabId, recordingId: manual.recordingId,
+    sequence: 1, gesture: { kind: 'click', selector: '#submit', at: Date.now() } })).ok, false);
+  const target = await evaluate(workerSession, `chrome.debugger.getTargets().then(list => list.find(t=>t.tabId===${a.tabId}).id)`);
+  const page = (await observer.rpc('Target.attachToTarget', { targetId: target, flatten: true })).sessionId;
+  await observer.rpc('Target.activateTarget', { targetId: target });
+  await evaluate(page, "document.querySelector('#submit').click();document.querySelector('#password').focus()");
+  await observer.rpc('Input.insertText', { text: 'OMIT-manual-919' }, page);
+  const point = await evaluate(page, "(()=>{const r=document.querySelector('#submit').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()");
+  for (const type of ['mousePressed', 'mouseReleased']) await observer.rpc('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 }, page);
+  await until(async () => (await call(a, 'recipe_record', { action: 'status' })).steps === 2, 'trusted field change and click');
+  const agentTarget = await call(a, 'resolve_target', { tabId: a.tabId, target: { selector: '#name' } });
+  await call(a, 'form_input', { tabId: a.tabId, ref: agentTarget.ref, documentId: agentTarget.documentId, value: 'Agent' });
+  await observer.rpc('Target.activateTarget', { targetId });
+  await button('Stoppa och granska');
+  await until(() => ui('document.querySelectorAll(".recording-step").length===3'), 'manual and agent steps ready together');
+  const reviewed = (await command({ action: 'recording-draft', sessionId: a.id })).result;
+  assert.deepEqual(reviewed.entries.map(entry => entry.action.target.selector), ['#password', '#submit', '#name']);
+  assert.doesNotMatch(JSON.stringify(reviewed), /OMIT-manual-919/);
+  assert.equal(reviewed.entries[0].input.sensitive, true);
+  await ui(`document.querySelector('[name=recording-name]').value='Manual form';const kind=document.querySelector('[name=recording-expect-kind-1]');kind.value='text';kind.dispatchEvent(new Event('change'));document.querySelector('[name=recording-expect-match-1]').value='Submitted'`);
+  await button('Spara granskat recept');
+  await until(() => ui('document.querySelector("#recording-root").textContent.includes("Manual form är sparat")'), 'manual draft saved after review');
+  const manualRecipe = JSON.parse(readFileSync(join(configDir, 'recipes.json'), 'utf8'))['Manual form'];
+  assert.equal(manualRecipe.actions.length, 3);
+  assert.doesNotMatch(JSON.stringify(manualRecipe), /OMIT-manual-919/);
+  assert.equal(await evaluate(page, 'window.submissions'), 3, 'review and save never replay a click');
+  console.log('Recording live: user gestures, explicit opt-in, omitted field values, foreign-tab rejection, mixed steps and reviewed save PASS');
+
+  // A stale target can be repaired from the preview. Neither requesting nor
+  // accepting a replacement dispatches the real button action.
+  await evaluate(page, "document.querySelector('#submit').id='submitUpdated'");
+  const payload = { sessionId: a.id, tabId: a.tabId, name: 'Manual form' };
+  const parameters = Object.fromEntries(Object.keys(manualRecipe.parameters).map(key => [key, 'REDACT-me']));
+  const preview = (await command({ action: 'preview', ...payload, parameters })).result;
+  assert.equal(preview.steps.length, 3);
+  assert.doesNotMatch(JSON.stringify(preview), /REDACT-me/);
+  const suggest = () => command({ action: 'recipe-suggest', ...payload, revision: preview.revision, index: 2 });
+  const firstTicket = (await suggest()).result.find(item => item.target === '#submitUpdated');
+  assert.ok(firstTicket);
+  await evaluate(page, "const oldButton=document.querySelector('#submitUpdated');oldButton.replaceWith(oldButton.cloneNode(true))");
+  const apply = suggestionId => command({ action: 'recipe-apply', sessionId: a.id, suggestionId });
+  assert.equal((await apply(firstTicket.id)).ok, false, 'a replacement element invalidates the displayed suggestion');
+  const secondTicket = (await suggest()).result.find(item => item.target === '#submitUpdated');
+  assert.equal((await command({ action: 'recipe-apply', sessionId: b.id, suggestionId: secondTicket.id })).ok, false);
+  assert.equal((await apply(secondTicket.id)).ok, true);
+  assert.equal((await apply(secondTicket.id)).ok, false, 'review ticket is single use');
+  assert.equal((await command({ action: 'start', ...payload, parameters, revision: preview.revision })).ok, false, 'stale preview cannot start an edited recipe');
+  assert.equal(JSON.parse(readFileSync(join(configDir, 'recipes.json'), 'utf8'))['Manual form'].actions[1].target.selector, '#submitUpdated');
+  assert.equal(await evaluate(page, 'window.submissions'), 3);
+  console.log('Recipe repair: live target discovery, stale document protection, review, persistence, no replay PASS');
+
   // Deterministic delayed UI replies exercise session changes without timing races.
   const { outputFiles } = await build({ stdin: { contents: "export {createRecipeRecordingView} from './extension/src/recipe-recording-view'", resolveDir: root }, bundle: true, write: false, format: 'iife', globalName: 'RecordingUI' });
   const blank = (await observer.rpc('Target.createTarget', { url: 'about:blank' })).targetId; targets.push(blank);

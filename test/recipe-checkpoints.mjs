@@ -12,7 +12,7 @@ const compiled = await build({ stdin: { contents: `export * from './src/recipe-c
 const { RecipeCheckpoints, startCheckpointRecipe, checkpointFingerprint, fingerprint, WorkflowControl, RunHistory, z } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`);
 const dir = mkdtempSync(join(tmpdir(), "tabai-checkpoints-"));
 const schemas = new Map([
-  ["computer", z.object({ tabId: z.number(), action: z.string(), ref: z.string(), documentId: z.string() })],
+  ["computer", z.object({ tabId: z.number(), action: z.string(), ref: z.string(), documentId: z.string(), expect: z.unknown().optional() })],
   ["resolve_target", z.object({ tabId: z.number(), target: z.object({ selector: z.string() }) })],
   ["wait_for", z.object({ tabId: z.number(), text: z.string().optional(), selector: z.string().optional(), timeoutMs: z.number().optional() })],
 ]);
@@ -27,8 +27,8 @@ const call = async (tool, args) => {
   throw new Error(`Unexpected ${tool}`);
 };
 const options = () => ({ store, history, workflows: new WorkflowControl(), deps: { schemas, call }, actions, tabId: 1, name: "checkpoint-test" });
-async function stopped() {
-  const config = options();
+async function stopped(steps = actions) {
+  const config = { ...options(), actions: steps };
   config.deps.call = async (tool, args) => {
     const result = await call(tool, args);
     if (tool === "wait_for" && args.text === "complete-1") config.workflows.stop(run.runId);
@@ -70,6 +70,35 @@ try {
   assert.deepEqual(clicks, ["ref_1", "ref_2"], "verified click is never replayed");
   await assert.rejects(startCheckpointRecipe({ ...options(), resumeId }), /No safe checkpoint/);
   assert.doesNotMatch(readFileSync(join(dir, "recipe-checkpoints.json"), "utf8"), /private.example|secret=value|complete-1|#button/);
+
+  const nested = actions.map(({ expect, ...step }) => ({ ...step, args: { ...step.args, expect } }));
+  for (const steps of [nested, [nested[0], actions[1]]]) {
+    const before = clicks.length;
+    const paused = await stopped(steps);
+    assert.equal(store.get(paused.resumeId).phase, "verified");
+    const waits = [];
+    const continued = await startCheckpointRecipe({ ...options(), actions: steps, resumeId: paused.resumeId,
+      deps: { schemas, call: async (tool, args) => {
+        if (tool === "wait_for") waits.push(args.text);
+        if (tool === "computer") assert.equal(args.expect, undefined);
+        return call(tool, args);
+      } } });
+    assert.equal((await continued.done).structuredContent.skippedSteps, 1);
+    assert.deepEqual(waits, ["complete-1", "complete-2"], "resume checks the prior outcome before the remaining input");
+    assert.deepEqual(clicks.slice(before), ["ref_1", "ref_2"], "nested expectations do not replay clicks");
+  }
+  const mixed = [actions[0], nested[1]];
+  assert.equal(checkpointFingerprint(mixed, 1), fingerprint(mixed.map(step => ({ ...step, args: { ...step.args, tabId: 0 } }))),
+    "existing mixed checkpoints keep their original identity");
+  for (const [invalid, reason] of [
+    [{ ...nested[1], expect: { text: "also declared" } }, /not both/],
+    [{ ...nested[1], args: { ...nested[1].args, expect: { predicate: "window.mutated=true" } } }, /declarative/],
+    [{ ...nested[1], args: { ...nested[1].args, action: "screenshot" } }, /input action/],
+  ]) {
+    const before = clicks.length;
+    await assert.rejects(startCheckpointRecipe({ ...options(), actions: [actions[0], invalid] }), reason);
+    assert.equal(clicks.length, before, "invalid later expectations stop the first input");
+  }
 
   const ambiguous = options();
   ambiguous.deps.call = async (tool, args, timeout) => {

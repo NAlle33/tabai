@@ -22,7 +22,11 @@ export interface DiagnosticSnapshot {
   dropped: number;
   degraded: boolean;
 }
+export interface BrokerInfo { version: string; buildId: string; protocol: number }
 export interface PanelDiagnostics {
+  serverVersion?: string;
+  extensionVersion?: string;
+  minimumExtensionVersion?: string;
   serverBuildId: string;
   extensionBuildId?: string;
   brokerBuildId?: string;

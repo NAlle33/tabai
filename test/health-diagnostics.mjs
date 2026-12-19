@@ -3,9 +3,9 @@ import { build } from "esbuild";
 import { watchdog } from "./watchdog.mjs";
 
 const stopWatchdog = watchdog();
-async function load(entry, plugin) {
+async function load(entry, plugin, buildId = "sha256:test-server") {
   const result = await build({ entryPoints: [entry], bundle: true, write: false, platform: "node", format: "esm",
-    define: { __CCMCP_BUILD_ID__: JSON.stringify("sha256:test-server") }, plugins: plugin ? [plugin] : [] });
+    define: { __CCMCP_BUILD_ID__: JSON.stringify(buildId) }, plugins: plugin ? [plugin] : [] });
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`);
 }
 const { collectHealth, panelDiagnostics } = await load("src/health.ts");
@@ -26,8 +26,26 @@ assert.equal((await collectHealth(bridge, "0.16.0")).brokerBuildStatus, "unknown
 const mismatch = await collectHealth({ ...bridge, call: async () => ({ extVersion: "0.14.1", buildId: "older" }) }, "0.15.0");
 assert.equal(mismatch.buildMismatch, true); assert.equal(mismatch.staleExtension, true);
 assert.equal(panelDiagnostics(mismatch).available, false);
+const legacy = panelDiagnostics(await collectHealth({ ...bridge, call: async () => ({ extVersion: "0.14.1" }) }, "0.15.0"));
+assert.equal(legacy.extensionVersion, "0.14.1");
+assert.equal(legacy.extensionBuildId, undefined);
+assert.equal(legacy.available, false);
 assert.equal((await collectHealth({ ...bridge, connected: false, call: () => { throw new Error("must not call"); } }, "0.15.0")).extension, "disconnected");
 assert.match((await collectHealth({ ...bridge, call: async () => { throw new Error("unavailable"); } }, "0.15.0")).extension.error, /unavailable/);
+
+const id = `sha256:${"5".repeat(64)}`, version = "1.2.3";
+const { assessCompatibility } = await load("extension/src/panel-compatibility.ts", undefined, id);
+const state = { brokerConnected: true, snapshotReceived: true, localVersion: version,
+  broker: { version, buildId: id, protocol: 1 }, session: { version, supported: true },
+  diagnostics: { available: true, extensionBuildId: id, brokerBuildId: id, serverBuildId: id, serverVersion: version, extensionVersion: version, minimumExtensionVersion: version } };
+assert.equal(assessCompatibility(state).status, "matching");
+for (const missing of ["broker", "session", "diagnostics", "snapshotReceived", "brokerConnected"])
+  assert.equal(assessCompatibility({ ...state, [missing]: undefined }).status, "unknown");
+assert.equal(assessCompatibility({ ...state, diagnostics: { ...state.diagnostics, serverBuildId: undefined } }).status, "unknown");
+assert.equal(assessCompatibility({ ...state, diagnostics: { ...state.diagnostics, brokerBuildId: `sha256:${"a".repeat(64)}` } }).status, "mismatch");
+assert.equal(assessCompatibility({ ...state, diagnostics: { ...state.diagnostics, extensionVersion: "1.0.0" } }).status, "incompatible");
+assert.equal(assessCompatibility({ ...state, broker: { ...state.broker, protocol: 2 } }).status, "incompatible");
+assert.equal(assessCompatibility({ ...state, session: { ...state.session, supported: false } }).status, "incompatible");
 
 let release, reads = 0;
 const held = new Promise(resolve => { release = resolve; });

@@ -30,8 +30,10 @@ export async function collectHealth(bridge: Pick<BridgeClient, "connected" | "pe
 
 export function panelDiagnostics(health: Awaited<ReturnType<typeof collectHealth>>): PanelDiagnostics {
   const extension = health.extension;
-  const details = typeof extension === "object" && extension !== null && "buildId" in extension ? extension : undefined;
-  return { serverBuildId: health.serverBuildId,
+  const details = typeof extension === "object" && extension !== null && !("error" in extension) ? extension : undefined;
+  return { serverBuildId: health.serverBuildId, serverVersion: health.serverVersion,
+    minimumExtensionVersion: MIN_EXTENSION_VERSION,
+    extensionVersion: typeof details?.extVersion === "string" ? details.extVersion : undefined,
     brokerBuildId: health.brokerBuildId,
     refresh: "refresh" in health ? health.refresh : (!health.brokerBuildId ? ["broker"] : []),
     extensionBuildId: typeof details?.buildId === "string" ? details.buildId : undefined,

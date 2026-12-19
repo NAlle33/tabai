@@ -1,3 +1,4 @@
+import { manualRecorder } from './manual-recorder';
 import { node } from './panel-views';
 import type { PanelCommand } from '../../shared/control-panel';
 import type { RecordingDraft, RecordingSave, RecordingStatus, RecordingStep } from '../../shared/recipe-recording';
@@ -36,7 +37,9 @@ function button(label: string, run: () => void) {
 function statusMessage(status: RecordingStatus, connected: boolean): string {
   if (!connected) return 'Välj en ansluten session för att spela in.';
   switch (status.state) {
-    case 'recording': return `Spelar in: ${status.steps} steg. Låt agenten utföra arbetsflödet och stoppa sedan inspelningen.`;
+    case 'recording': return status.manual
+      ? `Spelar in egna och agentens steg i flik ${status.tabId} · ${status.steps} steg. Lämna fältet när du skrivit klart. Håll panelen öppen.`
+      : `Spelar in: ${status.steps} steg. Låt agenten utföra arbetsflödet och stoppa sedan inspelningen.`;
     case 'stopping': return 'Väntar på det pågående steget. Inga nya steg tas med.';
     case 'blocked': return status.issue ?? 'Inspelningen kan inte sparas. Kontrollera sidan innan du börjar om.';
     case 'review': return `${status.steps} steg att granska. Varje steg behöver en resultatkontroll innan receptet sparas.`;
@@ -71,6 +74,11 @@ export function createRecipeRecordingView(request: Request, saved: () => Promise
   error.hidden = true;
   const tabs = node('select');
   tabs.name = 'recording-tab';
+  const manual = node('input'); manual.type = 'checkbox'; manual.name = 'recording-manual';
+  const option = node('label', '', 'checkpoint-option');
+  option.append(manual, document.createTextNode('Spela även in mina klick och formulärändringar i den här fliken'));
+  let stream: ReturnType<typeof manualRecorder> | undefined;
+  function detach() { stream?.close(); stream = undefined; }
   const start = button('Börja spela in', () => void act('start'));
   const stop = button('Stoppa och granska', () => void act('stop'));
   const review = button('Granska inspelningen', () => void act('review'));
@@ -80,7 +88,9 @@ export function createRecipeRecordingView(request: Request, saved: () => Promise
   const editor = node('div');
   element.append(node('h3', 'Spara ett arbetsflöde'), node('p', 'Spela in Tabais steg medan agenten arbetar i en vald flik. Stoppa, granska och spara som ett återanvändbart recept.', 'muted'),
     node('p', 'Inspelningen kan innehålla adresser och inmatad text. Lösenords- och kodfält får parametrar utan sparade värden. Utkastet försvinner om MCP-sessionen stängs.', 'muted'),
-    field('Flik att spela in', tabs), actions, statusText, error, editor);
+    field('Flik att spela in', tabs), option,
+    node('p', 'Dina egna fältvärden sparas aldrig. Ange dem när receptet körs. Gäller huvudsidan i den valda fliken, även efter sidbyten.', 'muted'),
+    actions, statusText, error, editor);
   let sessionId = '', generation = 0, connected = false, busy = false, sessionBusy = false;
   let status: RecordingStatus = { state: 'idle', steps: 0, pending: 0, revision: 0 };
   let draft: RecordingDraft | undefined;
@@ -89,10 +99,14 @@ export function createRecipeRecordingView(request: Request, saved: () => Promise
     const idle = status.state === 'idle' || status.state === 'saved';
     start.hidden = !idle; start.disabled = busy || !connected || sessionBusy || !tabs.value || !!status.pending;
     tabs.disabled = busy || !idle || !connected;
+    manual.disabled = tabs.disabled;
     stop.hidden = status.state !== 'recording'; stop.disabled = busy || !connected;
     review.hidden = status.state !== 'review'; review.disabled = busy || !connected || !status.steps;
     discard.hidden = idle; discard.disabled = busy || !connected || status.state === 'saving';
-    statusText.textContent = statusMessage(status, connected);
+    statusText.textContent = status.manual && status.state === 'recording' && !stream && !busy
+      ? 'Inspelningen av egna steg saknar kontakt med den här panelen. Slutför i ursprungspanelen eller kasta utkastet.'
+      : statusMessage(status, connected);
+    if (status.manual && status.state === 'recording' && !stream) stop.disabled = true;
     editor.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>('input,select,textarea,button').forEach(control => {
       control.disabled = busy || !connected || status.state !== 'review' || control.dataset.locked === 'true';
     });
@@ -100,6 +114,7 @@ export function createRecipeRecordingView(request: Request, saved: () => Promise
   function update(nextSession: string, online: boolean, next: RecordingStatus | undefined, available: Tab[], working: boolean, snapshotEpoch?: number) {
     const changedSession = nextSession !== sessionId;
     if (changedSession) {
+      detach(); manual.checked = false;
       generation++; sessionId = nextSession; busy = false; draft = undefined; editor.replaceChildren(); error.hidden = true;
     }
     connected = online && !!next; sessionBusy = working;
@@ -107,6 +122,8 @@ export function createRecipeRecordingView(request: Request, saved: () => Promise
     // Keep its original ticket when the host re-renders that cached snapshot.
     if (changedSession || snapshotEpoch === undefined || snapshotEpoch === generation)
       status = next ?? { state: 'idle', steps: 0, pending: 0, revision: 0 };
+    if (stream && (!connected || status.recordingId !== stream.recordingId || status.state !== 'recording'
+      || !available.some(tab => tab.tabId === status.tabId))) detach();
     const chosen = tabs.value, key = JSON.stringify(available);
     if (tabs.dataset.key !== key) {
       tabs.dataset.key = key; tabs.replaceChildren(...available.map(tab => new Option(tab.title || tab.url || `Flik ${tab.tabId}`, String(tab.tabId))));
@@ -121,18 +138,34 @@ export function createRecipeRecordingView(request: Request, saved: () => Promise
     busy = true; error.hidden = true; controls();
     try {
       if (action === 'start') {
-        const result = await request<RecordingStatus>({ action: 'recording-start', sessionId, tabId: Number(tabs.value) });
+        const tabId = Number(tabs.value), includeManual = manual.checked;
+        const result = await request<RecordingStatus>({ action: 'recording-start', sessionId, tabId, ...(includeManual ? { manual: true } : {}) });
         if (at !== generation) return;
         status = result;
+        if (includeManual) {
+          manual.checked = false;
+          if (!result.manual || !result.recordingId) throw new Error('Uppdatera MCP-servern för att spela in egna steg.');
+          stream = manualRecorder(sessionId, tabId, result.recordingId, request, () => {
+            stream = undefined;
+            error.textContent = 'Inspelningen avbröts. Kontrollera fliken, kasta utkastet och börja om.';
+            error.hidden = false;
+            controls();
+          });
+          await stream.ready;
+        }
       } else if (action === 'discard' && id) {
+        detach();
         const result = await request<RecordingStatus>({ action: 'recording-discard', sessionId, recordingId: id });
         if (at !== generation) return;
         status = result;
         draft = undefined;
         editor.replaceChildren();
       } else {
+        const manualCount = action === 'stop' && status.manual ? await stream?.finish() : undefined;
+        if (at !== generation) return;
+        if (action === 'stop') detach();
         const result = await request<RecordingDraft>(action === 'stop' && id
-          ? { action: 'recording-stop', sessionId, recordingId: id }
+          ? { action: 'recording-stop', sessionId, recordingId: id, ...(manualCount === undefined ? {} : { manualCount }) }
           : { action: 'recording-draft', sessionId });
         if (at !== generation) return;
         status = result;
@@ -228,7 +261,8 @@ function reviewStep(step: RecordingStep, index: number) {
     mode.onchange = update;
     update();
     element.append(field('Hitta elementet med', mode), selectorField, roleField, nameField);
-    readTarget = () => mode.value === 'selector' ? { selector: selector.value.trim() } : { role: role.value.trim(), name: name.value };
+    const frame = target.frameId === 0 ? { frameId: 0 } : {};
+    readTarget = () => mode.value === 'selector' ? { selector: selector.value.trim(), ...frame } : { role: role.value.trim(), name: name.value, ...frame };
   }
   const parameter = node('input'); parameter.type = 'checkbox'; parameter.name = `recording-parameter-${index}`;
   const parameterName = input(step.input?.parameterName, 120); parameterName.pattern = '[A-Za-z][A-Za-z0-9_-]*';
@@ -236,7 +270,7 @@ function reviewStep(step: RecordingStep, index: number) {
   const parameterField = field('Parameterns namn', parameterName);
   if (step.input) {
     parameter.checked = step.input.key === 'value';
-    if (step.input.sensitive) {
+    if (step.input.sensitive || step.input.omitted) {
       parameter.checked = true;
       parameter.disabled = true;
       parameter.dataset.locked = 'true';
@@ -244,7 +278,7 @@ function reviewStep(step: RecordingStep, index: number) {
     const label = node('label', '', 'checkpoint-option');
     label.append(parameter, document.createTextNode('Fråga efter värdet när receptet körs'));
     const value = step.action.args?.[step.input.key];
-    element.append(node('p', step.input.sensitive ? 'Känsligt fält. Värdet har inte sparats och måste anges vid körningen.' : `Inspelat värde: ${String(value).slice(0, 2000)}`, 'recording-value'), label, parameterField);
+    element.append(node('p', step.input.sensitive ? 'Känsligt fält. Värdet har inte sparats och måste anges vid körningen.' : step.input.omitted ? 'Ditt fältvärde har utelämnats och anges vid körningen.' : `Inspelat värde: ${String(value).slice(0, 2000)}`, 'recording-value'), label, parameterField);
     const update = () => {
       parameterField.hidden = !parameter.checked;
       parameterName.required = parameter.checked;
@@ -267,7 +301,7 @@ function reviewStep(step: RecordingStep, index: number) {
   const bindCheck = node('input');
   bindCheck.type = 'checkbox';
   bindCheck.checked = !!step.input && (step.input.sensitive || JSON.stringify(expect?.fieldValue?.value) === JSON.stringify(step.action.args?.[step.input.key]));
-  if (step.input?.sensitive) {
+  if (step.input?.sensitive || step.input?.omitted) {
     bindCheck.checked = true;
     bindCheck.dataset.locked = 'true';
   }

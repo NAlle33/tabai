@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { SECRET_PARAMETER_PREFIX, bindParameters, expectationSchema, isSecretParameter, parametersSchema, recipeSchema, type Action, type Parameters, type Recipe } from '../shared/workflow-schema';
-import { RECORDING_MAX_STEPS, recordingSaveSchema, type RecordingDraft, type RecordingSave, type RecordingStatus, type RecordingStep, type RecordingStore, type RecordingTarget } from '../shared/recipe-recording';
+import { RECORDING_MAX_STEPS, recordingSaveSchema, type ManualGesture, type RecordingDraft, type RecordingSave, type RecordingStatus, type RecordingStep, type RecordingStore, type RecordingTarget } from '../shared/recipe-recording';
 
 type Call = (tool: string, args: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
 type State = RecordingDraft & { receipt?: string };
@@ -47,6 +47,8 @@ function declarative(expect: unknown): Action['expect'] {
 export class RecipeRecording {
   private current?: State;
   private active = 0;
+  private lastAgentStep = 0;
+  private manualCount = 0;
   private inFlight = 0;
   private activityRevision = 0;
   constructor(private call: Call, private store: RecordingStore) {}
@@ -58,7 +60,7 @@ export class RecipeRecording {
   }
   draft(): RecordingDraft { return { ...this.status(), entries: copy(this.current?.entries ?? []) }; }
 
-  async start(tabId: number): Promise<RecordingStatus> {
+  async start(tabId: number, manual = false): Promise<RecordingStatus> {
     if (this.active || this.inFlight || this.current && this.current.state !== 'saved') throw new Error('Avsluta eller kasta den befintliga inspelningen först.');
     if (!Number.isSafeInteger(tabId) || tabId < 0) throw new Error('Välj en aktuell Tabai-flik.');
     const previous = this.current;
@@ -66,11 +68,46 @@ export class RecipeRecording {
     const context = await this.call('tabs_context_mcp', {}) as { tabs?: Array<{ tabId: number }> };
     if (!context.tabs?.some(tab => tab.tabId === tabId)) throw new Error('Fliken tillhör inte den valda sessionen.');
     if (this.current !== previous || this.active || this.inFlight || this.activityRevision !== activityRevision) throw new Error('Sessionen ändrades medan inspelningen startade. Vänta tills den är ledig och försök igen.');
-    this.current = { recordingId: randomUUID(), state: 'recording', revision: 1, tabId, entries: [], steps: 0, pending: 0 };
+    this.lastAgentStep = Date.now();
+    this.manualCount = 0;
+    this.current = { ...(manual ? { manual: true } : {}), recordingId: randomUUID(), state: 'recording', revision: 1, tabId, entries: [], steps: 0, pending: 0 };
     return this.status();
   }
-  stop(recordingId: string): RecordingDraft {
+  gesture(recordingId: string, tabId: number, sequence: number, gesture: ManualGesture) {
     const state = this.require(recordingId);
+    if (!state.manual || state.tabId !== tabId || state.state !== 'recording') throw new Error('Ingen egen inspelning pågår i den här fliken.');
+    if (state.pending || gesture.at < this.lastAgentStep || sequence !== this.manualCount + 1) {
+      this.block(state, 'Stegens ordning kunde inte säkerställas. Spela in igen med ett steg i taget.');
+    } else if (gesture.kind === 'unsupported' || state.entries.length >= RECORDING_MAX_STEPS) {
+      this.block(state, 'Steget saknar ett säkert mål eller inspelningen har nått 50 steg. Dela upp arbetsflödet och börja om.');
+    } else {
+      this.manualCount++;
+      const index = state.entries.length + 1, selector = gesture.selector;
+      const target = { selector, frameId: 0 };
+      const sensitive = gesture.kind === 'secret';
+      const parameterName = `${sensitive ? SECRET_PARAMETER_PREFIX : ''}value_${index}`;
+      const binding = { $param: parameterName };
+      const click = gesture.kind === 'click';
+      const step: RecordingStep = click
+        ? { id: randomUUID(), title: `Eget klick · ${selector}`, checkSource: 'required',
+            action: { tool: 'computer', args: { action: 'left_click' }, target } }
+        : { id: randomUUID(), title: `Eget fält · ${selector}`, checkSource: 'suggested',
+            input: { key: 'value', type: gesture.kind === 'toggle' ? 'boolean' : 'string', parameterName, sensitive, omitted: true },
+            action: { tool: gesture.kind === 'select' ? 'select_option' : 'form_input', target,
+              args: { value: binding }, expect: { fieldValue: { selector, value: binding } } } };
+      if (Buffer.byteLength(JSON.stringify([...state.entries, step])) > 256 * 1024) this.block(state, 'Inspelningen är för stor. Dela upp arbetsflödet.');
+      else {
+        state.entries.push(step);
+        state.steps = state.entries.length;
+        state.revision++;
+      }
+    }
+    return this.status();
+  }
+  stop(recordingId: string, manualCount?: number): RecordingDraft {
+    const state = this.require(recordingId);
+    if (state.state === 'recording' && state.manual && manualCount !== this.manualCount)
+      this.block(state, 'Inspelningen av egna steg har avbrutits. Kasta utkastet och börja om.');
     if (state.state === 'recording') {
       state.state = state.pending ? 'stopping' : 'review';
       state.revision++;
@@ -99,6 +136,7 @@ export class RecipeRecording {
     if (reads.has(action.tool) || action.tool === 'computer' && ['screenshot', 'wait'].includes(String(args.action))) return noop;
     // Track logical mutations even before opt-in: a start's ownership lookup
     // must not race an action that would otherwise fall outside the draft.
+    const recorded = this.current?.manual && this.current.tabId === args.tabId ? this.current : undefined;
     this.inFlight++; this.activityRevision++;
     let finish: (success: boolean) => Promise<void>;
     try {
@@ -114,6 +152,7 @@ export class RecipeRecording {
       try {
         await finish(success);
       } finally {
+        if (recorded && recorded === this.current) this.lastAgentStep = Date.now();
         this.inFlight--;
       }
     };
@@ -311,6 +350,7 @@ export function reviewedRecipe(entries: RecordingStep[], input: RecordingSave): 
     action.expect = expected;
     if (entry.input) {
       const { key, type, sensitive } = entry.input, parameter = review.parameter;
+      if (entry.input.omitted && !parameter?.enabled) throw new Error('Egen inmatning måste anges vid körningen.');
       if (sensitive && !parameter?.enabled) throw new Error('Känsliga fält måste få sitt värde som parameter vid körningen.');
       // The prefix is what makes the start form mask the value later.
       if (sensitive && parameter && !isSecretParameter(parameter.name)) throw new Error(`Känsliga fält behåller prefixet ${SECRET_PARAMETER_PREFIX} i parameterns namn, så att värdet döljs när receptet körs.`);
@@ -322,7 +362,7 @@ export function reviewedRecipe(entries: RecordingStep[], input: RecordingSave): 
         samples[parameter.name] = type === 'boolean' ? false : type === 'number' ? 1 : 'validation';
         const previous = action.args![key], binding = { $param: parameter.name };
         action.args![key] = binding;
-        if (action.expect?.fieldValue && sensitive) action.expect.fieldValue.value = binding;
+        if (action.expect?.fieldValue && (sensitive || entry.input.omitted)) action.expect.fieldValue.value = binding;
         if (key === 'url' && expected.url === previous) expected.url = `{{${parameter.name}}}`;
       }
     } else if (review.parameter) throw new Error('Steget har inget inmatningsvärde.');

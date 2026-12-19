@@ -164,5 +164,31 @@ try {
     await finish(true); release({ tabs: [{ tabId: 1 }] });
     await assert.rejects(starting, /ändrades/); assert.equal(recorder.status().state, 'idle');
   });
+  await test('manual recording needs explicit opt-in, an ordered stream and acknowledgement from its owner', async () => {
+    const recorder = new RecipeRecording(call, store);
+    const gesture = () => ({ at: Date.now(), kind: 'text', selector: '#name' });
+    const first = await recorder.start(1);
+    assert.throws(() => recorder.gesture(first.recordingId, 1, 1, gesture()), /Ingen egen/);
+    recorder.discard(first.recordingId);
+    const second = await recorder.start(1, true);
+    assert.throws(() => recorder.gesture(second.recordingId, 2, 1, gesture()), /Ingen egen/);
+    recorder.gesture(second.recordingId, 1, 1, gesture());
+    assert.equal(recorder.stop(second.recordingId).state, 'blocked', 'a lost stream cannot save a partial draft');
+    recorder.discard(second.recordingId);
+    const third = await recorder.start(1, true);
+    assert.equal(recorder.gesture(third.recordingId, 1, 2, gesture()).state, 'blocked');
+    recorder.discard(third.recordingId);
+    const fourth = await recorder.start(1, true);
+    recorder.gesture(fourth.recordingId, 1, 1, gesture());
+    recorder.gesture(fourth.recordingId, 1, 2, { ...gesture(), kind: 'toggle', selector: '#enabled' });
+    const draft = recorder.stop(fourth.recordingId, 2);
+    assert.equal(draft.state, 'review');
+    assert.deepEqual(draft.entries.map(step => step.action.args.value), [{ $param: 'value_1' }, { $param: 'value_2' }]);
+    const invalid = review(draft, 'Invalid gesture');
+    invalid.steps[0].parameter.enabled = false;
+    await assert.rejects(recorder.save(invalid), /Egen inmatning/);
+    await recorder.save(review(draft, 'Gestures'));
+    assert.equal(store.load().Gestures.parameters.value_2.type, 'boolean');
+  });
   console.log(`Recipe recording: ${checks} contract groups PASS`);
 } finally { rmSync(directory, { recursive: true, force: true }); stopWatchdog(); }

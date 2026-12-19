@@ -1,5 +1,7 @@
 // First import: switches zod's string evaluation off before any schema is built.
 import "./zod-no-eval";
+import { duringAgentInput, forgetManualRecording } from "./manual-gestures";
+import { recipeCandidates } from "./recipe-candidates";
 import { toolScreenshotMarked } from "./marked-screenshot";
 import { toolReadPageDiff, reapPerceptionState } from "./perception-snapshots";
 import { toolDialog, reapDialogState, releaseUnownedTabs } from "./dialog-controller";
@@ -102,7 +104,7 @@ async function executeTool(tool: string, args: any): Promise<unknown> {
     case "read_page":
       return args.compact ? toolReadPageCompact(args) : toolReadPage(args);
     case "resolve_target":
-      return toolResolveTarget(args);
+      return args.recipeCandidates === true ? recipeCandidates(args) : toolResolveTarget(args);
     case "extract_table":
       return toolExtractTable(args);
     case "read_page_diff":
@@ -191,7 +193,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // Display metadata comes from the broker envelope, never tool arguments.
       // Health touches no group, so it never waits on this step.
       if (msg.sessionName !== undefined && msg.tool !== "health") await rememberSessionName(sessionId, msg.sessionName);
-      return executeTool(msg.tool, args);
+      return duringAgentInput(sessionId, msg.tool, args, () => executeTool(msg.tool, args));
     };
     withPresence(msg.sessionId, msg.tool, args, () => msg.tool === "health" || msg.tool === "extension_reload"
       ? run() : traceOperation(msg.sessionId, "tool.execute", run, { tabId: typeof args.tabId === "number" ? args.tabId : undefined })).then(
@@ -227,6 +229,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // and starts the persisted cleanup retries.
     if (msg.event === SESSION_CLOSED && typeof msg.sessionId === "string") {
       if (!fromOffscreen(sender)) return false;
+      forgetManualRecording(msg.sessionId);
       scheduleSessionReap(msg.sessionId);
       void retryFailedReaps().catch(() => console.warn("[tabs] could not read failed session cleanups"));
       void reapDownloadState(msg.sessionId).catch(() => console.warn("[download] could not persist session cleanup"));

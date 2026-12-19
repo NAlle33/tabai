@@ -1,3 +1,5 @@
+import { BUILD_ID } from "../shared/build-info";
+import { EXTENSION_VERSION, PROTOCOL_VERSION } from "../shared/protocol";
 import { randomUUID } from "node:crypto";
 import { PANEL_VERSION, PANEL_TIMEOUT_MS, PANEL_MAX_RESPONSE_BYTES, parsePanelCommand, type PanelSession } from "../shared/control-panel";
 
@@ -38,6 +40,12 @@ export class PanelRouter {
         const result = command.action === "modules" ? this.modules.list()
           : this.modules.request(command.moduleId, command.operation, command.input);
         void result.then(result => reply({ ok: true, result }), error => reply({ ok: false, error: error instanceof Error ? error.message : "Modulfel" }));
+        return;
+      }
+      if (command.action === "broker-info") {
+        // The release version is baked into this broker, independently of
+        // whatever extension or MCP session is connected to its sockets.
+        reply({ ok: true, result: { version: EXTENSION_VERSION, buildId: BUILD_ID, protocol: PROTOCOL_VERSION } });
         return;
       }
       if (command.action === "sessions") {

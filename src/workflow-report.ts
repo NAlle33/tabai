@@ -1,5 +1,5 @@
 import type { Action, WorkflowRun, RunDeps } from "./tool-orchestration";
-import type { RunHistory } from "./run-history";
+import type { RunHistory, StepScreenshots } from "./run-history";
 import type { RunRecord } from "../shared/run-record";
 
 /** History is a local diagnostic index, not a transcript. Raw browser errors
@@ -7,7 +7,7 @@ import type { RunRecord } from "../shared/run-record";
 export async function workflowResponse(
   run: WorkflowRun,
   actions: Action[],
-  deps: { history: Pick<RunHistory, "save">; call: RunDeps["call"]; captureOnError?: boolean },
+  deps: { history: Pick<RunHistory, "save">; call: RunDeps["call"]; captureOnError?: boolean; captures?: StepScreenshots },
 ) {
   let screenshot: string | undefined;
   let screenshotError: string | undefined;
@@ -37,7 +37,7 @@ export async function workflowResponse(
   };
   let historyError: string | undefined;
   try {
-    await deps.history.save(record, screenshot);
+    await deps.history.save(record, screenshot, run.status === "cancelled" ? undefined : deps.captures);
   } catch {
     historyError = "Could not persist run history; workflow outcome is unchanged";
   }
@@ -46,6 +46,7 @@ export async function workflowResponse(
     content: [{ type: "text" as const, text: JSON.stringify(results, null, 2) }],
     structuredContent: {
       ...summary, historySaved: !historyError, screenshotSaved: !!screenshot && !historyError,
+      ...(deps.captures && run.status !== "cancelled" ? { imagesIncomplete: !!historyError || deps.captures.incomplete } : {}),
       ...(historyError ? { historyError } : {}), ...(screenshotError ? { screenshotError } : {}),
     },
     isError: !run.ok,

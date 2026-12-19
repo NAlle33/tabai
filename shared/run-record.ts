@@ -10,6 +10,8 @@ export interface RunRecord {
   failedStep?: number;
   steps: RunStep[];
   screenshot?: boolean;
+  imagesIncomplete?: boolean;
 }
 
-export interface RunStep { index: number; tool: string; status: RunStatus; durationMs: number; stage?: string; error?: string; incidentId?: string }
+export type StepImage = { index: number; side: "before" | "after" };
+export interface RunStep { images?: StepImage["side"][]; index: number; tool: string; status: RunStatus; durationMs: number; stage?: string; error?: string; incidentId?: string }

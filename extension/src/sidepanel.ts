@@ -17,6 +17,9 @@ import { groupTitle } from "./tab-group-helpers";
 import { flushAssistantDrafts } from "./personal-modules";
 import { createPanelDebugging } from "./panel-debugging";
 import { initAppearance } from "./panel-appearance";
+import { renderCompatibility } from "./panel-compatibility";
+import type { BrokerInfo } from "../../shared/diagnostics";
+import { createRecipePreview } from "./recipe-preview";
 import { createRecipeRecordingView } from './recipe-recording-view';
 
 // Apply the saved palette before the first poll paints the panel contents.
@@ -41,7 +44,8 @@ let connected = false;
 let polling = false;
 // A poll asked for while one runs (a session switch) runs right after it instead of being dropped.
 let pollAgain = false;
-let recipesFailed = false, recipesLoading = false;
+let recipesFailed = false;
+let recipesLoadingFor: number | undefined;
 let starting = false;
 let awaitingStatus = false;
 let generation = 0;
@@ -52,6 +56,9 @@ let snapshot: PanelSnapshot = { runs: [], calls: [] };
 let recordingSnapshotEpoch = 0;
 let activityKey = "";
 const debugging = createPanelDebugging(request, () => sessionId, () => connected);
+const captureSteps = el<HTMLInputElement>("capture-steps");
+const previewButton = el<HTMLButtonElement>("preview-recipe");
+const preview = createRecipePreview(el("recipe-preview"), request, updateStart);
 const recording = createRecipeRecordingView(request, loadRecipes);
 el('recording-root').append(recording.element);
 
@@ -70,7 +77,12 @@ function options(select: HTMLSelectElement, values: SelectOption[], selected: st
 }
 
 function clearSession() {
+  preview.clear();
+  captureSteps.checked = false;
   debugging.close();
+  delete el("compatibility").dataset.key;
+  delete el("compatibility").dataset.compatibility;
+  el("compatibility").textContent = "Kontrollerar versioner och anslutning…";
   generation++;
   connected = false;
   awaitingStatus = false;
@@ -92,7 +104,7 @@ function clearSession() {
 function updateStart() {
   const busy = snapshot.runs.some(active) || snapshot.calls.length > 0;
   recording.update(sessionId, connected, snapshot.recording, tabs, busy, recordingSnapshotEpoch);
-  startButton.disabled = starting || awaitingStatus || !connected || busy || !tabs.length || !recipes.length;
+  previewButton.disabled = startButton.disabled = preview.pending || starting || awaitingStatus || !connected || busy || !tabs.length || !recipes.length;
   el("start-help").textContent = !connected ? "Sessionen är inte ansluten." : awaitingStatus ? "Hämtar aktuell körstatus innan en ny start tillåts." : busy ? "Sessionen arbetar. Du kan starta när den är redo." : !tabs.length ? "Be agenten öppna en Tabai-flik i den här sessionen först." : "Receptets åtgärder utförs i webbläsaren när du startar.";
   startButton.textContent = resumeSelect.value ? "Återuppta efter kontrollpunkt" : "Starta recept";
   // A resumable start must write a checkpoint, which an unreadable store refuses.
@@ -102,6 +114,7 @@ function renderCheckpoints() {
   const checkpoints = snapshot.checkpoints?.filter(item => item.name === recipeSelect.value) ?? [];
   const ready = checkpoints.filter(item => item.resumable);
   const selected = ready.some(item => item.resumeId === resumeSelect.value) ? resumeSelect.value : "";
+  if (selected !== resumeSelect.value) preview.clear();
   options(resumeSelect, [{ value: "", label: "Ny körning" }, ...ready.map(item => ({ value: item.resumeId,
     label: `Fortsätt efter steg ${item.completedSteps} av ${item.totalSteps} · ${new Date(item.updatedAt).toLocaleString("sv-SE")}`,
   }))], selected);
@@ -168,6 +181,8 @@ function tick() {
 }
 
 function renderParameters() {
+  preview.clear();
+  captureSteps.checked = false;
   const recipe = recipes.find(item => item.name === recipeSelect.value);
   const fields = el("parameter-fields");
   fields.replaceChildren();
@@ -180,12 +195,9 @@ function renderParameters() {
 }
 
 async function loadRecipes() {
-  if (!connected || recipesLoading) return;
-  recipesLoading = true;
-  try { await readRecipes(); } finally { recipesLoading = false; }
-}
-async function readRecipes() {
   const at = generation;
+  if (!connected || recipesLoadingFor === at) return;
+  recipesLoadingFor = at;
   message("recipes-message", "Hämtar recept…");
   try {
     const result = await request<{ recipes: PanelRecipe[]; total: number }>({ action: "recipes", sessionId });
@@ -204,10 +216,12 @@ async function readRecipes() {
   } catch (error) {
     // The next poll tries again, so a slow answer does not leave the list empty until a manual refresh.
     if (at === generation) { recipesFailed = true; message("recipes-message", `Kunde inte läsa recepten. ${String(error)}`); }
+  } finally {
+    if (recipesLoadingFor === at) recipesLoadingFor = undefined;
   }
 }
 
-async function loadHistory() {
+async function loadHistory(runId?: string) {
   if (!connected) return;
   const at = generation;
   el("history-list").replaceChildren(node("p", "Hämtar historik…", "muted"));
@@ -215,6 +229,11 @@ async function loadHistory() {
     const records = await request<RunRecord[]>({ action: "history", sessionId });
     if (at !== generation) return;
     el("history-list").replaceChildren(...records.map(record => renderHistoryRecord(record, snapshot.debugging ? debugging : undefined)));
+    if (runId) {
+      const detail = [...el("history-list").querySelectorAll<HTMLDetailsElement>("details")].find(item => item.dataset.runId === runId);
+      if (detail) { detail.open = true; detail.scrollIntoView({ block: "nearest" }); }
+      else el("history-list").prepend(node("p", "Körningen saknas i den här sessionens historik.", "notice"));
+    }
     if (!records.length) el("history-list").append(node("p", "Inga körningar ännu. Starta ett sparat recept eller låt agenten köra ett arbetsflöde.", "muted"));
   } catch (error) {
     if (at === generation) {
@@ -226,14 +245,22 @@ async function poll() {
   if (polling) { pollAgain = true; return; }
   polling = true;
   const at = generation;
+  let brokerConnected = false, broker: BrokerInfo | undefined, current: PanelSession | undefined;
+  let localVersion = "";
   try {
-    const sessions = await request<PanelSession[]>({ action: "sessions" });
+    localVersion = chrome.runtime.getManifest().version;
+    const [sessions, info] = await Promise.all([
+      request<PanelSession[]>({ action: "sessions" }),
+      request<BrokerInfo>({ action: "broker-info" }).catch(() => undefined),
+    ]);
+    brokerConnected = true;
+    broker = info;
     if (at !== generation) return;
     if (initial && sessions.length) {
       sessionId = sessions.find(session => session.supported)?.sessionId ?? sessions[0].sessionId;
       initial = false;
     }
-    const current = sessions.find(session => session.sessionId === sessionId);
+    current = sessions.find(session => session.sessionId === sessionId);
     const values = sessions.map(session => ({
       value: session.sessionId,
       label: `${groupTitle(session.sessionId, session.sessionName)}${session.supported ? "" : " (uppdatera servern)"}`,
@@ -266,6 +293,7 @@ async function poll() {
       const selectedTab = tabs.some(tab => String(tab.tabId) === tabSelect.value)
         ? tabSelect.value
         : String(tabs.find(tab => tab.active)?.tabId ?? tabs[0]?.tabId ?? "");
+      if (selectedTab !== tabSelect.value) preview.clear();
       options(
         tabSelect,
         tabs.map(tab => ({ value: String(tab.tabId), label: tab.title || tab.url || `Flik ${tab.tabId}` })),
@@ -274,16 +302,22 @@ async function poll() {
       if (!wasConnected) {
         if (view === "recipes") void loadRecipes();
         if (view === "history") void loadHistory();
-      } else if (recipesFailed && view === "recipes" && !recipesLoading) void loadRecipes();
+      } else if (recipesFailed && view === "recipes") void loadRecipes();
     } else {
       debugging.close();
+      preview.clear();
       snapshot = { runs: [], calls: [] };
     }
+    renderCompatibility(el("compatibility"), { brokerConnected, broker, session: current, localVersion,
+      diagnostics: snapshot.diagnostics, snapshotReceived: connected });
     renderActivity();
   } catch (error) {
     if (at === generation) {
       connected = false;
+      el("connection").textContent = brokerConnected ? "Den valda sessionen svarar inte." : "Ingen kontakt med brokern.";
+      renderCompatibility(el("compatibility"), { brokerConnected, broker, session: current, localVersion, snapshotReceived: false });
       debugging.close();
+      preview.clear();
       message("connection-error", String(error));
       renderActivity();
     }
@@ -293,8 +327,10 @@ async function poll() {
   }
 }
 
-async function setView(next: View) {
-  if (next === view || !await flushAssistantDrafts()) return;
+async function setView(next: View, runId?: string) {
+  if (next === view) { if (next === "history" && runId) await loadHistory(runId); return; }
+  if (!await flushAssistantDrafts()) return;
+  preview.clear();
   debugging.close();
   view = next;
   for (const name of ["activity", "recipes", "history"] as const) {
@@ -304,12 +340,18 @@ async function setView(next: View) {
     if (button.dataset.view === view) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
   });
   if (view === "recipes" && !recipes.length) void loadRecipes();
-  if (view === "history") void loadHistory();
+  if (view === "history") void loadHistory(runId);
   window.scrollTo({ top: 0, behavior: "instant" });
 }
 
 document.querySelectorAll<HTMLButtonElement>('nav[aria-label="Panelvyer"] [data-view]').forEach(button => {
   button.addEventListener("click", () => void setView(button.dataset.view as View));
+});
+document.addEventListener("tabai-show-run", event => {
+  const runId = (event as CustomEvent).detail?.runId;
+  if (typeof runId !== "string") return;
+  el<HTMLDetailsElement>("technical-controls").open = true;
+  void setView("history", runId);
 });
 sessionSelect.addEventListener("change", () => {
   sessionId = sessionSelect.value;
@@ -317,7 +359,16 @@ sessionSelect.addEventListener("change", () => {
   clearSession();
   void poll();
 });
+el("recipe-form").addEventListener("input", () => { preview.clear(); updateStart(); });
 recipeSelect.addEventListener("change", renderParameters);
+previewButton.addEventListener("click", () => {
+  const recipe = recipes.find(item => item.name === recipeSelect.value);
+  if (!recipe || !el<HTMLFormElement>("recipe-form").reportValidity()) return;
+  const parameters = collectParameters(recipe, el("parameter-fields"));
+  message("form-error");
+  void preview.show({ action: "preview", sessionId, name: recipe.name, tabId: Number(tabSelect.value), parameters,
+    ...(resumeSelect.value ? { resumeId: resumeSelect.value } : { resumable: el<HTMLInputElement>("resumable").checked }) });
+});
 resumeSelect.addEventListener("change", updateStart);
 el("refresh").addEventListener("click", async () => {
   await poll();
@@ -334,7 +385,9 @@ el<HTMLFormElement>("recipe-form").addEventListener("submit", async event => {
   updateStart();
   message("form-error");
   try {
-    const common = { sessionId, name: recipe.name, tabId: Number(tabSelect.value), parameters };
+    const common = { sessionId, name: recipe.name, tabId: Number(tabSelect.value), parameters,
+      ...(preview.revision ? { revision: preview.revision } : {}), ...(captureSteps.checked ? { captureSteps: true } : {}) };
+    captureSteps.checked = false;
     await request(resumeSelect.value ? { action: "resume", ...common, resumeId: resumeSelect.value }
       : { action: "start", ...common, ...(el<HTMLInputElement>("resumable").checked ? { resumable: true } : {}) });
     if (at === generation) setView("activity");

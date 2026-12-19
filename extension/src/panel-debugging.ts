@@ -1,3 +1,4 @@
+import type { StepImage } from "../../shared/run-record";
 import type { PanelCommand, PanelImageChunk } from "../../shared/control-panel";
 import { PANEL_IMAGE_CHUNK_CHARS, PANEL_IMAGE_MAX_CHARS } from "../../shared/panel-image";
 import type { TimeoutIncident } from "../../src/timeout-incidents";
@@ -27,14 +28,15 @@ export function createPanelDebugging(
     dialog = surface; surface.showModal();
     return { id, content, valid: () => current === generation && id === session() && connected() };
   }
-  async function image(runId: string) {
+  async function image(runId: string, image?: StepImage) {
     if (!connected() || !session()) return;
-    const viewer = open("Sparad felbild");
+    const title = image ? `Steg ${image.index} · ${image.side === "before" ? "före" : "efter"}` : "Sparad felbild";
+    const viewer = open(title);
     try {
       const chunks: string[] = [];
       let offset = 0, total: number | undefined;
       do {
-        const chunk = await request<PanelImageChunk>({ action: "history-image", sessionId: viewer.id, runId, offset });
+        const chunk = await request<PanelImageChunk>({ action: "history-image", sessionId: viewer.id, runId, offset, ...(image ? { image } : {}) });
         if (!viewer.valid()) return;
         if (chunk.mimeType !== "image/png" || chunk.offset !== offset || !Number.isSafeInteger(chunk.total)
           || chunk.total < 1 || chunk.total > PANEL_IMAGE_MAX_CHARS || (total !== undefined && total !== chunk.total)
@@ -43,9 +45,9 @@ export function createPanelDebugging(
           throw new Error("Ogiltig sparad bild.");
         }
         chunks.push(chunk.base64); offset += chunk.base64.length; total = chunk.total;
-        viewer.content.textContent = `Hämtar felbild… ${Math.round(offset / total * 100)} %`;
+        viewer.content.textContent = `Hämtar bild… ${Math.round(offset / total * 100)} %`;
       } while (offset < total);
-      const img = node("img"); img.alt = "Sparad bild från det misslyckade steget";
+      const img = node("img"); img.alt = title;
       img.addEventListener("error", () => { if (viewer.valid()) viewer.content.replaceChildren(node("p", "Bilden kunde inte visas.", "notice error")); });
       img.src = `data:image/png;base64,${chunks.join("")}`;
       viewer.content.replaceChildren(img);

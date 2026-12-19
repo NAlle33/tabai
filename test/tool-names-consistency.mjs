@@ -16,7 +16,7 @@ function nodes(root, predicate) {
   return found;
 }
 const namedFunction = (root, name) => nodes(root, n => ts.isFunctionDeclaration(n) && n.name?.text === name);
-const ORCHESTRATED = ["browser_batch", "upload_image", "recipe_save", "recipe_list", "recipe_run", "recipe_resume", "recipe_checkpoints", "recipe_record", "timeout_incidents", "run_history"];
+const ORCHESTRATED = ["browser_batch", "upload_image", "recipe_save", "recipe_list", "recipe_preview", "recipe_run", "recipe_resume", "recipe_checkpoints", "recipe_record", "timeout_incidents", "run_history"];
 const expected = [...EXTENSION_TOOLS, ...ORCHESTRATED].sort();
 
 function checkCatalog(source) {

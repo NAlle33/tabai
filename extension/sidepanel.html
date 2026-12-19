@@ -6,6 +6,7 @@
     <title>Tabai · Din vardagsassistent</title>
     <link rel="icon" href="icons/tabai-32.png" />
     <link rel="stylesheet" href="sidepanel.css" />
+    <link rel="stylesheet" href="workflow.css" />
   </head>
   <body>
     <div class="shell">
@@ -27,6 +28,7 @@
       </div>
       <p id="connection" class="muted" role="status">Hämtar anslutna sessioner.</p>
       <p id="connection-error" class="notice error" role="alert" hidden></p>
+      <section id="compatibility" aria-label="Anslutning och kompatibilitet"><p class="muted">Kontrollerar versioner och anslutning…</p></section>
       <nav aria-label="Panelvyer">
         <button type="button" data-view="activity" aria-current="page">Pågår</button>
         <button type="button" data-view="recipes">Recept</button>
@@ -53,12 +55,16 @@
             <p id="start-help" class="muted"></p>
             <div class="field"><label for="resume-checkpoint">Körning</label><select id="resume-checkpoint"><option value="">Ny körning</option></select><p id="checkpoint-help" class="muted"></p></div>
             <label class="checkpoint-option"><input id="resumable" type="checkbox"> Spara kontrollpunkter för säker återupptagning</label>
+            <label class="checkpoint-option"><input id="capture-steps" type="checkbox"> Spara bilder före och efter varje steg</label>
+            <p class="muted">Bilder kan visa känslig information. De lagras lokalt och kan öppnas i den här sessionen.</p>
+            <button id="preview-recipe" type="button">Förhandsgranska steg</button>
+            <section id="recipe-preview" aria-live="polite" hidden></section>
             <button id="start" class="primary" type="submit">Starta recept</button>
           </form>
         </section>
         <section id="history-view" aria-labelledby="history-heading" hidden>
           <h3 id="history-heading">Tidigare körningar</h3>
-          <p class="muted">De senaste 100 körningarna i serverns lokala historik, delad mellan sessioner. Inmatade värden och sidresultat sparas inte här.</p>
+          <p class="muted">De senaste 100 körningarna delas mellan lokala sessioner. Stegbilder kan visa inmatade värden och öppnas bara i sessionen som tog dem.</p>
           <div id="history-list"><p class="muted">Välj en session för att läsa historiken.</p></div>
         </section>
       </div>

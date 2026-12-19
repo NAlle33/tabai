@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { RunHistory } from "../dist/run-history.mjs";
+import { RunHistory, StepScreenshots } from "../dist/run-history.mjs";
 import { watchdog } from "./watchdog.mjs";
 
 const stopWatchdog = watchdog();
@@ -17,6 +17,50 @@ const record = (offset = 0) => ({
   steps: [{ index: 1, tool: "navigate", status: "succeeded", durationMs: 10 },
     { index: 2, tool: "computer", status: "failed", durationMs: 14, stage: "dispatch", error: "dispatch.failed" }],
 });
+
+async function checkHistoryReaders(history, path, runId) {
+  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const { registerCatalog } = await import("../dist/tool-catalog.mjs");
+  const server = new McpServer({ name: "history", version: "1.0.0" });
+  const client = new Client({ name: "history-reader", version: "1.0.0" });
+  let panel;
+  registerCatalog(server, { history, bridge: { configurePanel: (_version, handler) => { panel = handler; } } });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const get = args => client.callTool({ name: "run_history", arguments: { runId, ...args } });
+  const image = () => panel({ action: "history-image", runId, offset: 0 });
+  const file = join(path, `${runId}.png`);
+  try {
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    assert.equal((await get({ includeScreenshot: true })).content[1].data, PNG);
+    assert.equal((await image()).base64, PNG);
+    for (const damaged of [true, false]) {
+      if (damaged) writeFileSync(file, "bad PNG");
+      else rmSync(file);
+      const metadata = history.get(runId, false);
+      assert.equal(metadata.pngBase64, undefined);
+      assert.equal(metadata.record.failedStep, 2);
+      assert.deepEqual(history.list(), [metadata.record]);
+      assert.deepEqual(await panel({ action: "history" }), [metadata.record]);
+      for (const args of [{}, { includeScreenshot: false }]) {
+        const detail = await get(args);
+        assert.ok(!detail.isError);
+        assert.equal(detail.content.length, 1);
+        assert.deepEqual(JSON.parse(detail.content[0].text), metadata.record);
+      }
+      const failure = await get({ includeScreenshot: true });
+      assert.equal(failure.isError, true);
+      const reason = damaged ? /invalid.*PNG/i : /screenshot.*missing/i;
+      assert.match(failure.content[0].text, reason);
+      await assert.rejects(image(), reason);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}
 const [mode, path] = process.argv.slice(2);
 if (mode === "--writer") {
   const history = new RunHistory(path, 3);
@@ -45,6 +89,12 @@ if (mode === "--writer") {
     }
     await assert.rejects(history.save(first, PNG), /already stored/);
     console.log("  ✓ restart-visible metadata and actual separate PNG bytes have private modes");
+
+    const readersPath = join(dir, "readers");
+    const readers = new RunHistory(readersPath);
+    await readers.save(first, PNG);
+    await checkHistoryReaders(readers, readersPath, first.runId);
+    console.log("  ✓ tool and panel can still read run metadata beside a missing or damaged screenshot");
 
     const traces = new RunHistory(join(dir, "traces"));
     const succeeded = { ...record(), status: "succeeded", completedSteps: 2, failedStep: undefined };
@@ -95,6 +145,27 @@ if (mode === "--writer") {
     assert.equal(existsSync(join(path, `${orphan}.png`)), false);
     assert.equal(existsSync(join(path, "not-a-run.png")), true);
     console.log("  ✓ bounded retention removes paired images and safe orphan PNGs only");
+
+    const imagePath = join(dir, "images");
+    const images = new RunHistory(imagePath, 1), foreign = new RunHistory(imagePath);
+    const captures = new StepScreenshots();
+    const capture = async () => ({ base64: PNG, mimeType: "image/png" });
+    for (const side of ["before", "after"]) await captures.capture(1, side, 1, capture);
+    await captures.capture(2, "before", 1, async () => ({ mimeType: "image/png", base64: "invalid" }));
+    const item = record();
+    await images.save(item, undefined, captures);
+    const image = { index: 1, side: "after" };
+    assert.deepEqual(images.get(item.runId).record.steps[0].images, ["before", "after"]);
+    assert.equal(images.get(item.runId).record.imagesIncomplete, true);
+    assert.equal(images.get(item.runId, true, image).pngBase64, PNG);
+    assert.equal(foreign.get(item.runId).record.steps[0].images, undefined);
+    assert.throws(() => foreign.get(item.runId, true, image), /sessionen/);
+    assert.throws(() => images.get(item.runId, true, { index: 2, side: "before" }), /sessionen/);
+    assert.equal(readdirSync(imagePath).filter(name => name.endsWith(".png")).length, 2);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await images.save(record());
+    assert.equal(readdirSync(imagePath).filter(name => name.endsWith(".png")).length, 0);
+    console.log("  ✓ step screenshots are bound to their session, bounded, and pruned alongside metadata");
 
     const corruptId = randomUUID();
     const corruptFile = join(path, `${corruptId}.json`);

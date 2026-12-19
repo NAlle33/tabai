@@ -188,6 +188,7 @@ const crossArgs = {
   select_option: { ref: refs.choice, value: "Second" },
   upload_image: { ref: refs.upload },
   recipe_run: { name: runProbe },
+  recipe_preview: { name: runProbe },
   recipe_resume: { resumeId: resumeId ?? randomUUID(), name: resumeProbe },
   recipe_record: { action: "start" },
   gif_creator: { action: "start_recording" },
@@ -207,7 +208,7 @@ const crossArgs = {
 };
 // Recording and resuming check the calling session's own tab list in the server
 // and refuse there, before any extension call, with their own message.
-const serverRefusals = { recipe_record: /Fliken tillhör inte den valda sessionen/, recipe_resume: /Target tab is not owned/ };
+const serverRefusals = { recipe_preview: /Fliken tillhör inte den valda sessionen/, recipe_record: /Fliken tillhör inte den valda sessionen/, recipe_resume: /Target tab is not owned/ };
 const gateRefusal = `TAB_NOT_IN_GROUP: Tab ${tabA} is not in your session's MCP tab group`;
 const tabTools = (await B.listTools()).tools.filter(tool => tool.inputSchema?.properties?.tabId).map(tool => tool.name);
 check("every catalog tool with a tabId has cross-session arguments, and no stale entry remains",

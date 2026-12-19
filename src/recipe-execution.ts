@@ -1,5 +1,5 @@
 import type { Action } from "../shared/workflow-schema";
-import type { RunDeps } from "./tool-orchestration";
+import { actionExpectation, type RunDeps } from "./tool-orchestration";
 import type { WorkflowControl } from "./workflow-control";
 import type { RunHistory } from "./run-history";
 import { fingerprint, type RecipeCheckpoint, type RecipeCheckpoints } from "./recipe-checkpoints";
@@ -19,13 +19,16 @@ function storedFormRefs(action: Action): boolean {
 /** Rebinding requires explicit fresh targets. A persisted raw ref, coordinate or
  * fixed tab ID is not portable to a new document/session. */
 export function checkpointFingerprint(actions: Action[], tabId: number): string {
+  let hasExpectation = false;
   for (const action of actions) {
     if (action.args?.tabId !== tabId) throw new Error("Resumable recipes require a single owned tab");
     if (STORED_TARGET_KEYS.some(key => action.args?.[key] !== undefined) || storedFormRefs(action))
       throw new Error("Resumable recipes require fresh targets, not stored refs or coordinates");
-    if (action.expect?.predicate) throw new Error("Resumable checkpoints require declarative expectations, not executable predicates");
+    const expect = actionExpectation(action);
+    if (expect?.predicate) throw new Error("Resumable checkpoints require declarative expectations, not executable predicates");
+    if (expect) hasExpectation = true;
   }
-  if (!actions.some(action => action.expect)) throw new Error("Resumable recipes require at least one declarative expectation");
+  if (!hasExpectation) throw new Error("Resumable recipes require at least one declarative expectation");
   // The caller supplies the new owned tab; all other data must match exactly.
   return fingerprint(actions.map(action => ({ ...action, args: { ...action.args, tabId: 0 } })));
 }
@@ -41,7 +44,8 @@ async function validateResume(record: RecipeCheckpoint, actions: Action[], tabId
   if (await pageHash(call, tabId) !== record.urlHash) {
     throw new Error("Page URL changed since the checkpoint; resume blocked");
   }
-  const expect = actions[record.cursor - 1]?.expect;
+  const previous = actions[record.cursor - 1];
+  const expect = previous && actionExpectation(previous);
   if (!expect || expect.predicate) throw new Error("Checkpoint has no safe expectation");
   const timeoutMs = Math.min(expect.timeoutMs ?? RESUME_EXPECTATION_TIMEOUT_MS, RESUME_EXPECTATION_TIMEOUT_MS);
   // A stability window as long as the timeout can never be met: the first
@@ -84,7 +88,7 @@ export async function startCheckpointRecipe(options: {
     },
     afterStep: async index => {
       const action = actions[offset + index];
-      if (action.expect) await store.change(record, { phase: "verified", cursor: offset + index + 1, urlHash: await pageHash(deps.call, tabId) });
+      if (actionExpectation(action)) await store.change(record, { phase: "verified", cursor: offset + index + 1, urlHash: await pageHash(deps.call, tabId) });
       else await store.change(record, { phase: "unverified" });
     },
   }, history, name, options.captureOnError);

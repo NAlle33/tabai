@@ -8,6 +8,12 @@ const b = { sessionId: "bbbbbbbbbbbbbbbb", panelVersion: 1, serverVersion: "0.12
 const old = { sessionId: "cccccccccccccccc", send: () => { throw new Error("Old client must never receive reverse requests"); } };
 router.add(a); router.add(b); router.add(old);
 const request = command => router.request({ id: "ui-request", command }, reply => replies.push(reply));
+request({ action: "broker-info" });
+const info = replies.pop().result;
+assert.match(info.version, /^\d+\.\d+\.\d+$/);
+assert.equal(info.protocol, 1);
+assert.ok(info.buildId);
+assert.equal(sentA.length + sentB.length, 0, "broker reports its own running build");
 request({ action: "sessions" });
 const sessions = replies.pop().result;
 assert.deepEqual(sessions.map(s => s.supported), [true, true, false]);
@@ -23,6 +29,8 @@ router.respond(a, { id: sentA[0].id, ok: true, result: "duplicate" });
 assert.equal(replies.length, 0);
 request({ action: "snapshot", sessionId: old.sessionId }); assert.equal(replies.pop().ok, false);
 for (const command of [
+  { action: "recording-gesture", sessionId: a.sessionId, recordingId: "4af66b13-f3ad-452b-87a3-e1cbc6256b36", tabId: 1, sequence: 1,
+    gesture: { kind: "text", selector: "#name", at: Date.now(), value: "field contents are forbidden" } },
   { action: "arbitrary_tool", sessionId: a.sessionId },
   { action: "start", sessionId: a.sessionId, name: "x", tabId: 1, parameters: {}, __sessionId: b.sessionId },
   { action: "record", sessionId: a.sessionId, runId: "../../private" },

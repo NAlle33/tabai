@@ -207,6 +207,12 @@ try {
     assert.equal(diagnostics.available, true); assert.equal(diagnostics.buildMismatch, false);
   });
   await openAdvanced();
+  await until(() => ui("document.querySelector('#compatibility').dataset.compatibility==='matching'"), "automatic compatibility check");
+  check("advanced diagnostics report all three live release versions", () => {
+    assert.equal(diagnostics.extensionVersion, manifest.version);
+    assert.equal(diagnostics.serverVersion, manifest.version);
+  });
+  assert.equal(await ui(`[...document.querySelectorAll('#compatibility dd')].filter(row=>row.textContent.includes(${JSON.stringify(manifest.version)})).length`), 3);
   const advanced = await ui(`(()=>{const page=document.querySelector('${assistantCard} .assistant-settings-page[data-page="advanced"]'),session=page.querySelector('#session'),rect=session?.getBoundingClientRect();return {session:!!session,visible:!!rect&&rect.width>0&&rect.height>0,refresh:page.contains(document.querySelector('#refresh')),views:[...page.querySelectorAll('nav[aria-label="Panelvyer"] [data-view]')].map(button=>button.dataset.view),shellHidden:getComputedStyle(document.querySelector('.technical-home')).display==='none'};})()`);
   check("Settings → Avancerat holds the session picker, manual refresh and the Pågår, Recept and Historik views", () => {
     assert.deepEqual(advanced, { session: true, visible: true, refresh: true, views: ["activity", "recipes", "history"], shellHidden: true });
@@ -223,6 +229,7 @@ try {
     await ui(`(()=>{const send=chrome.runtime.sendMessage,ids=${JSON.stringify(distinct)};const replace=function(message,...rest){const reply=send.call(chrome.runtime,message,...rest);return message?.command?.action==='snapshot'?Promise.resolve(reply).then(value=>value?.result?.diagnostics?{...value,result:{...value.result,diagnostics:{...value.result.diagnostics,...ids}}}:value):reply;};chrome.runtime.sendMessage=replace;window.__restoreDiagnostics=()=>{chrome.runtime.sendMessage=send;};if(chrome.runtime.sendMessage!==replace)throw new Error('the panel snapshot replies cannot be observed');})()`);
     let shown;
     try {
+      await until(() => ui("document.querySelector('#compatibility').dataset.compatibility==='mismatch'"), "automatic mismatch warning");
       shown = await until(async () => { const rows = await rowsByLabel(); return JSON.stringify(rows) === JSON.stringify(byLabel(distinct)) && rows; }, "distinct build IDs in the diagnostics rows").catch(rowsByLabel);
     } finally { await ui("window.__restoreDiagnostics?.();delete window.__restoreDiagnostics"); }
     const real = await until(async () => { const rows = await rowsByLabel(); return JSON.stringify(rows) === JSON.stringify(byLabel(diagnostics)) && rows; }, "real build IDs back in the diagnostics rows").catch(rowsByLabel);
@@ -295,17 +302,75 @@ try {
     throw new Error(`${error.message}; the panel showed ${JSON.stringify(seen)}`);
   });
   check("empty recipe UI provides the actual creation route", () => {});
-  await call(a, "recipe_save", { name: "Fyll testformulär", description: "Live test av text, tal och ja/nej.",
+  const formRecipe = { name: "Fyll testformulär",
     parameters: { name: { type: "string" }, count: { type: "number", default: 3 }, enabled: { type: "boolean", default: true } },
     actions: [
       { tool: "form_input", args: { value: { $param: "name" } }, target: { selector: "#name" } },
       { tool: "form_input", args: { value: { $param: "count" } }, target: { selector: "#count" } },
       { tool: "form_input", args: { value: { $param: "enabled" } }, target: { selector: "#enabled" } },
-    ] });
-  await ui(`document.querySelector('#refresh').click()`);
+    ] };
+  const selectSession = id => ui(`document.querySelector('#session').value=${JSON.stringify(id)};document.querySelector('#session').dispatchEvent(new Event('change'))`);
+  // Both servers use the same disposable store. Save a newer version after
+  // holding A's real reply so only B's reply can show the new description.
+  for (const oldFirst of [true, false]) {
+    const description = oldFirst ? "Första versionen" : "Live test av text, tal och ja/nej.";
+    await ui(`(()=>{
+      const send=chrome.runtime.sendMessage;
+      window.recipeReplies=new Map();
+      chrome.runtime.sendMessage=async function(message,...rest) {
+        const reply=await send.call(this,message,...rest);
+        if(message?.command?.action!=='recipes') return reply;
+        return new Promise(resolve=>recipeReplies.set(message.command.sessionId,()=>resolve(reply)));
+      };
+      window.restoreRecipeReplies=()=>{
+        chrome.runtime.sendMessage=send;
+        for(const release of recipeReplies.values()) release();
+        delete window.recipeReplies; delete window.restoreRecipeReplies;
+      };
+      document.querySelector('#refresh').click();
+    })()`);
+    const held = id => until(() => ui(`recipeReplies.has(${JSON.stringify(id)})`), "automatic recipe request for selected session");
+    const release = id => ui(`recipeReplies.get(${JSON.stringify(id)})()`);
+    try {
+      await held(a.id);
+      await call(a, "recipe_save", { ...formRecipe, description });
+      await selectSession(b.id);
+      await held(b.id);
+      if (oldFirst) await release(a.id);
+      await release(b.id);
+      await until(() => ui(`!document.querySelector('#recipe-form').hidden`), "new session's recipe form");
+      if (!oldFirst) await release(a.id);
+      const shown = await ui(`document.querySelector('#recipe-description').textContent`);
+      check(`switching sessions loads the new recipes automatically (old reply first: ${oldFirst})`, () => assert.ok(shown.includes(description), shown));
+    } finally { await ui("restoreRecipeReplies()"); }
+    await selectSession(a.id);
+    await until(() => ui(`!document.querySelector('#recipe-form').hidden`), "original session's recipe form");
+    await until(() => ui("document.querySelectorAll('#compatibility[data-compatibility=matching] dd').length===3"), "compatibility is restored even when both sessions have the same version");
+  }
   await until(() => ui(`!!document.querySelector('[data-parameter="name"]')`), "typed fields");
-  await ui(`document.querySelector('[data-parameter="name"]').value='Panelvärde';document.querySelector('[data-parameter="count"]').value='7';document.querySelector('[data-parameter="enabled"]').value='false';document.querySelector('#start').click()`);
-  await until(async () => (await command({ action: "snapshot", sessionId: a.id })).result.runs.some(r => r.status === "succeeded"), "recipe completion");
+  await ui(`document.querySelector('[data-parameter="name"]').value='Panelvärde';document.querySelector('[data-parameter="count"]').value='7';document.querySelector('[data-parameter="enabled"]').value='false';document.querySelector('#capture-steps').click();document.querySelector('#preview-recipe').click()`);
+  await until(() => ui("document.querySelectorAll('#recipe-preview li').length===3"), "preview lists the actual three validated actions");
+  const mcpPreview = await call(a, "recipe_preview", { tabId: a.tabId, name: formRecipe.name, parameters: { name: "MCP-value" } });
+  assert.equal(mcpPreview.steps.length, 3);
+  assert.doesNotMatch(JSON.stringify(mcpPreview), /MCP-value/);
+  const shownPreview = await ui("document.querySelector('#recipe-preview').textContent");
+  check("preview reveals targets without argument values", () => { assert.match(shownPreview, /#count/); assert.doesNotMatch(shownPreview, /Panelvärde/); });
+  assert.equal(await call(a, "javascript_tool", { tabId: a.tabId, text: "document.querySelector('#name').value" }), "");
+  assert.equal((await command({ action: "snapshot", sessionId: a.id })).result.runs.length, 0, "preview creates no run");
+  await until(() => ui("!document.querySelector('#start').disabled"), "ready after preview");
+  await ui("document.querySelector('#start').click()");
+  const completed = await until(async () => (await command({ action: "snapshot", sessionId: a.id })).result.runs.find(r => r.status === "succeeded"), "recipe completion");
+  const images = await call(a, "run_history", { runId: completed.runId });
+  assert.deepEqual(images.steps.map(step => step.images), Array.from({ length: 3 }, () => ["before", "after"]));
+  const imageRequest = { action: "history-image", runId: completed.runId, offset: 0, image: { index: 1, side: "after" } };
+  check("opted-in step images stay in the capturing session", () => assert.equal(images.imagesIncomplete, undefined));
+  assert.equal((await command({ ...imageRequest, sessionId: b.id })).ok, false);
+  assert.equal((await command({ ...imageRequest, sessionId: a.id })).result.mimeType, "image/png");
+  await ui(`document.dispatchEvent(new CustomEvent("tabai-show-run", {detail:{runId:${JSON.stringify(completed.runId)}}}))`);
+  await until(() => ui("document.querySelectorAll('#history-list details[open] .step-image').length===6"), "direct navigation to step images");
+  await ui("document.querySelector('#history-list .step-image').click()");
+  await until(() => ui("!!document.querySelector('.debug-viewer img')?.naturalWidth"), "before image renders");
+  await ui("document.querySelector('.debug-viewer button').click();document.querySelector('[data-view=activity]').click()");
   const values = await call(a, "javascript_tool", { tabId: a.tabId, text: "[document.querySelector('#name').value,document.querySelector('#count').value,document.querySelector('#enabled').checked]" });
   check("UI starts a real recipe with correctly typed parameters", () => assert.deepEqual(values, ["Panelvärde", "7", false]));
   const foreign = await command({ action: "start", sessionId: a.id, name: "Fyll testformulär", parameters: { name: "foreign" }, tabId: b.tabId });
