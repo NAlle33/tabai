@@ -10,9 +10,10 @@
 //     and a call still queued for a reconnecting extension is dropped at it;
 //   - the client-port token: a missing or wrong token is refused with HTTP 401;
 //   - a real BridgeClient survives a broker crash without replaying a sent call.
-import { openSocket, waitOpen, closeSockets, stopChild, ownChild, stopChildren } from "./helpers/socket-fixture.mjs";
+import { openSocket, waitOpen, closeSocket, closeSockets, stopChild, ownChild, stopChildren } from "./helpers/socket-fixture.mjs";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { once } from "node:events";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { basename, dirname, join, resolve } from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -111,11 +112,21 @@ function expectClose(firstFrame) {
   });
 }
 
-// Broker A — owns CLIENT_PORT first. PER_CLIENT_MAX=2 keeps the cap test small.
-brokerA = ownChild(children, spawn(process.execPath, [brokerPath], {
+// Advance only the broker's wall clock on demand. Its real timers keep their
+// original delay so a reconnect can run after a deadline but before its timer.
+brokerA = ownChild(children, spawn(process.execPath, ["--input-type=module", "-e", `
+  const now = Date.now;
+  process.on("message", offset => { Date.now = () => now() + offset; process.send("clock-set"); });
+  await import(${JSON.stringify(pathToFileURL(brokerPath).href)});
+`], {
   env: { ...process.env, CCMCP_PORT: EXT_PORT, CCMCP_CLIENT_PORT: CLIENT_PORT, CCMCP_PER_CLIENT_MAX: "2" },
-  stdio: "ignore",
+  stdio: ["ignore", "ignore", "ignore", "ipc"],
 }));
+async function setClockOffset(ms) {
+  const changed = once(brokerA, "message");
+  brokerA.send(ms);
+  await changed;
+}
 
 let fakeExt;
 let exitCode = 1;
@@ -271,6 +282,28 @@ try {
   check("a call cancelled at its deadline fails TIMEOUT and stays retryable",
     late?.ok === false && late.error?.code === "TIMEOUT" && late.error?.retryable === true, JSON.stringify(late));
   lateClient.close();
+
+  await closeSocket(fakeExt);
+  const pendingAnswers = new Map();
+  const pendingClient = await connectWs(CLIENT_URL, undefined, (_ws, frame) => pendingAnswers.set(frame.id, frame));
+  pendingClient.send(JSON.stringify({ role: "client", sessionKey: "timer-race", version: PROTOCOL_VERSION }));
+  for (const id of ["short-deadline", "short-timeout", "overflow"]) {
+    pendingClient.send(JSON.stringify({ id, tool: id, args: {}, timeoutMs: id === "short-timeout" ? 10000 : 30000,
+      deadline: Date.now() + (id === "short-deadline" ? 10000 : 30000) }));
+  }
+  // The session cap proves both earlier calls are in the queue before the clock moves.
+  await waitFor(() => pendingAnswers.get("overflow")?.error?.code === "SESSION_BUSY", "both calls to enter the broker queue");
+  await setClockOffset(20000);
+  const raced = [];
+  fakeExt = await connectWs(EXT_URL, EXT, (_ws, frame) => raced.push(frame));
+  await waitFor(() => pendingAnswers.size === 3 && raced.length > 0, "deadline checks before the timer callback");
+  await setClockOffset(0);
+  check("reconnect before timer delivery writes neither expired command", !raced.some(frame => frame.tool));
+  for (const id of ["short-deadline", "short-timeout"]) {
+    const error = pendingAnswers.get(id)?.error;
+    check(`${id} expires unsent and retryable`, error?.code === "TIMEOUT" && error.retryable === true);
+  }
+  pendingClient.close();
 
   // A disconnected caller cannot leave a never-sent mutation in the queue.
   fakeExt.close();

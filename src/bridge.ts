@@ -173,6 +173,7 @@ export class Bridge {
     sessionId?: string,
     id = randomUUID(),
     sessionName?: string,
+    deadline?: number,
   ): Promise<unknown> {
     let frame: string;
     try {
@@ -183,7 +184,7 @@ export class Bridge {
     } catch (e) {
       return Promise.reject(e instanceof Error ? e : new Error(String(e)));
     }
-    return this.calls.add(id, frame, tool, timeoutMs);
+    return this.calls.add(id, frame, tool, timeoutMs, deadline);
   }
 
   /** Cancel a still-queued call (broker abandons a client's call). */

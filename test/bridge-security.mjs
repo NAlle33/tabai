@@ -9,7 +9,9 @@
 import { openSocket, closeSockets } from "./helpers/socket-fixture.mjs";
 import { watchdog } from "./watchdog.mjs";
 import { serializeToolResponse } from "./protocol-fixtures.mjs";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { allocatePorts } from "./free-port.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -68,6 +70,22 @@ const handshake = (url, opts) =>
   });
 
 const TOKEN = "test-secret";
+// Exercise the real broker in a disposable home. A directory can never be
+// read as the file, even when the test user can bypass permission bits.
+const [extensionPort, clientPort] = await allocatePorts(2);
+for (const name of ["bridge-token", "extension-id"]) {
+  const home = join(logDir, name);
+  mkdirSync(join(home, ".claude-chrome-mcp", name), { recursive: true });
+  const broker = spawnSync(process.execPath, ["dist/broker.js"], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, CCMCP_LOG_DIR: home, CCMCP_CONFIG_DIR: home,
+      CCMCP_MODULE_CONFIG_DIR: home, CCMCP_PORT: extensionPort, CCMCP_CLIENT_PORT: clientPort,
+      BRIDGE_TOKEN: name === "bridge-token" ? "" : TOKEN },
+    encoding: "utf8", timeout: 5000,
+  });
+  const log = readdirSync(home).filter(file => file.endsWith(".log")).map(file => readFileSync(join(home, file), "utf8")).join("");
+  check(`broker refuses unreadable ${name} before listening`, broker.status === 1 && log.includes(name)
+    && !log.includes("client-endpoint-up") && !(broker.stderr + log).includes(TOKEN));
+}
 const bridge = new Bridge(TOKEN, 0);
 const port = await bridge.ready();
 const url = `ws://127.0.0.1:${port}`;

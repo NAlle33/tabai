@@ -11,8 +11,9 @@ export function resolveToken() {
   if (process.env.BRIDGE_TOKEN) return process.env.BRIDGE_TOKEN;
   try {
     return readFileSync(join(homedir(), ".claude-chrome-mcp", "bridge-token"), "utf8").trim();
-  } catch {
-    return ""; // no file → no-auth default
+  } catch (error) {
+    if (error.code === "ENOENT") return "";
+    throw error;
   }
 }
 

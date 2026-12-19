@@ -75,7 +75,17 @@ const panel = new PanelRouter(modules);
 // port (:9223) keeps using BRIDGE_TOKEN env only (the popup field), unchanged.
 // Both sources are kept on purpose: changing which token a port expects would
 // lock out an installation that works today.
-const CLIENT_TOKEN = resolveToken();
+// Read both before binding either port. The detached broker has no console,
+// so name the failed setting in the log without including its value.
+function readAuthFile(file: string, read: () => string): string {
+  try { return read(); } catch {
+    logBroker("auth-read-failed", { file });
+    console.error(`[broker] Could not read ${file}. Check the file and its permissions.`);
+    process.exit(1);
+  }
+}
+const CLIENT_TOKEN = readAuthFile("bridge-token", resolveToken);
+const EXTENSION_ID = readAuthFile("extension-id", resolveExtensionId);
 const EXT_TOKEN = process.env.BRIDGE_TOKEN ?? "";
 
 // The broker runs detached with stdio:'ignore', so console output is discarded.
@@ -206,7 +216,7 @@ clientWss.on("listening", () => {
     // deferred while it was away (never for a live session; a hello cancels
     // its own). Frames on one socket keep this order.
     () => { clientSessions.announceSessions(); flushPendingReaps(); },
-    resolveExtensionId(),
+    EXTENSION_ID,
   );
   bridge.panelHandler = (message, reply) => panel.request(message, reply);
   // Only the actual extension advertises this capability. Fake/test bridges and

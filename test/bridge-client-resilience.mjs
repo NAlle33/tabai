@@ -83,7 +83,11 @@ try {
   });
   const source = `import assert from 'node:assert/strict'; import { BridgeClient } from './dist/bridge-client.mjs';
     let token = 'old-test-token';
-    const b = new BridgeClient(() => token);
+    let reads = 0;
+    const b = new BridgeClient(() => {
+      if (++reads <= 2) throw new Error('unreadable private-token-value');
+      return token;
+    });
     process.stdin.once('data', () => { token = 'updated-test-token'; });
     console.log(await b.call('test', {}, 10000));
     const inspection = b.call('health', {}, 10000, false);
@@ -110,6 +114,8 @@ try {
   for (let i = 0; i < 200 && !stdout.includes("observation activity passed"); i++) await wait(25);
   assert(accepted >= 1 && stdout.includes("observation activity passed"), `next connect must refresh token and preserve activity semantics: ${stderr}`);
   assert.equal((stderr.match(/broker rejected the token/g) ?? []).length, 1);
+  assert.equal((stderr.match(/could not read bridge-token/g) ?? []).length, 1);
+  assert.doesNotMatch(stderr, /private-token-value/);
   assert.equal(projectName, 'Hej och Hå', 'npm start must name the caller project, not the Tabai installation');
   await stopChild(child);
   projectName = undefined;
@@ -140,7 +146,7 @@ try {
     const msg = JSON.parse(data.toString());
     if (msg.role === "client") {
       if (behaviour === "reject") ws.close(4004, "protocol version mismatch");
-      if (behaviour === "acknowledge") ws.send(acknowledgement());
+      if (behaviour === "acknowledge" || behaviour === "late-acknowledgement") ws.send(acknowledgement());
       // "silent": a broker built before the acknowledgement existed sends nothing.
       return;
     }
@@ -151,19 +157,25 @@ try {
   const fakeAddress = fake.address();
   assert(fakeAddress && typeof fakeAddress !== "string");
   const fakePort = fakeAddress.port;
-  const twoCalls = timeoutMs => `import { BridgeClient } from './dist/bridge-client.mjs';
+  const twoCalls = (timeoutMs, advanceClock) => `import { BridgeClient } from './dist/bridge-client.mjs';
     const client = new BridgeClient(() => '');
     const report = (name, promise) => promise.then(
       () => process.send({ name, ok: true }),
       error => process.send({ name, ok: false, code: error.code, retryable: error.retryable }));
     report('queued', client.call('queued-before-open', {}, ${timeoutMs}));
-    client.ws.once('open', () => report('direct', client.call('made-after-open', {}, ${timeoutMs})));`;
+    client.ws.once('open', () => {
+      report('direct', client.call('made-after-open', {}, ${timeoutMs}));
+      if (${advanceClock}) {
+        const now = Date.now;
+        Date.now = () => now() + ${timeoutMs};
+      }
+    });`;
   async function runTwoCalls(mode, timeoutMs) {
     behaviour = mode;
     received.length = 0;
     remaining.length = 0;
     const results = new Map();
-    child = ownChild(children, spawn(process.execPath, ["--input-type=module", "-e", twoCalls(timeoutMs)], {
+    child = ownChild(children, spawn(process.execPath, ["--input-type=module", "-e", twoCalls(timeoutMs, mode === "late-acknowledgement")], {
       env: childEnv(fakePort), stdio: ["ignore", "ignore", "pipe", "ipc"],
     }));
     child.on("message", message => results.set(message.name, message));
@@ -188,6 +200,14 @@ try {
   assert.ok(acknowledged.remaining.length === 2 && acknowledged.remaining.every(left => left > 0 && left <= 10000),
     `each call carries the absolute deadline at which its client gives up: ${JSON.stringify(acknowledged.remaining)}`);
   console.log("  ✓ each written call carries its client's deadline");
+
+  const late = await runTwoCalls("late-acknowledgement", 10000);
+  assert.deepEqual(late.received, [], "the delayed acknowledgement must not flush expired calls");
+  for (const result of [late.queued, late.direct]) {
+    assert.equal(result?.code, "TIMEOUT");
+    assert.equal(result?.retryable, true);
+  }
+  console.log("  ✓ an acknowledgement after the deadline never writes expired calls, even before the timers run");
 
   const legacy = await runTwoCalls("silent", 10000);
   assert.ok(legacy.queued?.ok && legacy.direct?.ok, JSON.stringify(legacy));

@@ -153,10 +153,10 @@ export function createBrokerClientSession({ getBridge, reaper, panel, pendingRea
   ): Promise<void> {
     // The client gives up at its deadline; a call still undispatched by then
     // must never reach the extension. Nothing was sent on, so it is retryable.
-    const remaining = deadline === undefined ? timeoutMs : deadline - Date.now();
-    const deadlineError = { code: "TIMEOUT", message: `Tool '${tool}' reached its deadline before dispatch`, retryable: true };
-    if (remaining <= 0) {
-      safeSend(client.ws, { id, ok: false, error: deadlineError });
+    const now = Date.now();
+    const dispatchDeadline = Math.min(now + timeoutMs, deadline ?? Infinity);
+    if (dispatchDeadline <= now) {
+      safeSend(client.ws, { id, ok: false, error: { code: "TIMEOUT", message: `Tool '${tool}' reached its deadline before dispatch`, retryable: true } });
       return;
     }
     const bridge = getBridge();
@@ -183,38 +183,25 @@ export function createBrokerClientSession({ getBridge, reaper, panel, pendingRea
     client.inflight++;
     const bridgeId = randomUUID();
     client.pendingIds.add(bridgeId);
-    // Bounded by the client's deadline. The extension hop raises a shorter budget
-    // to its 1 s floor, so a call still queued there (no extension connected)
-    // could be written after the client has already reported TIMEOUT. Cancel it
-    // at the deadline instead: cancel() does nothing once the call was written,
-    // and such a call ends on the extension hop's own timer, never written again.
-    const budget = Math.min(timeoutMs, remaining);
-    let expired = false;
-    const deadlineTimer = setTimeout(() => {
-      expired = bridge.cancel(bridgeId);
-      if (expired) logBroker("call-cancelled", { id: bridgeId, sessionId: client.sessionId, reason: "deadline" });
-    }, budget);
+    // The extension queue owns both the deadline timer and the last check before writing.
     // Closure-bound: the reply goes to THIS client's socket only.
     try {
-      const result = await bridge.call(tool, { ...args, __sessionId: client.sessionId }, budget, client.sessionId, bridgeId, client.sessionName);
+      const result = await bridge.call(tool, { ...args, __sessionId: client.sessionId }, timeoutMs,
+        client.sessionId, bridgeId, client.sessionName, dispatchDeadline);
       safeSend(client.ws, { id, ok: true, result });
     } catch (e: any) {
-      // A call cancelled at its deadline was never written on: retryable.
-      // Otherwise preserve the extension hop's REAL code + retryability (rawMessage
+      // Preserve the extension hop's REAL code + retryability (rawMessage
       // is the un-prefixed text; the client re-prefixes once for display).
       safeSend(client.ws, {
         id,
         ok: false,
-        error: expired
-          ? deadlineError
-          : {
-              code: e?.code ?? "TOOL_ERROR",
-              message: e?.rawMessage ?? String(e?.message ?? e),
-              retryable: e?.retryable ?? false,
-            },
+        error: {
+          code: e?.code ?? "TOOL_ERROR",
+          message: e?.rawMessage ?? String(e?.message ?? e),
+          retryable: e?.retryable ?? false,
+        },
       });
     } finally {
-      clearTimeout(deadlineTimer);
       client.pendingIds.delete(bridgeId);
       client.inflight--;
     }

@@ -11,23 +11,22 @@ import { join } from "node:path";
 export const TOKEN_PATH = join(homedir(), ".claude-chrome-mcp", "bridge-token");
 export const EXTENSION_ID_PATH = join(homedir(), ".claude-chrome-mcp", "extension-id");
 
-export function resolveToken(): string {
-  const env = process.env.BRIDGE_TOKEN;
-  if (env) return env;
+function readOptional(path: string): string {
   try {
-    return readFileSync(TOKEN_PATH, "utf8").trim();
-  } catch {
-    return ""; // no file → no-auth default
+    return readFileSync(path, "utf8").trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw error;
   }
+}
+
+export function resolveToken(): string {
+  return process.env.BRIDGE_TOKEN || readOptional(TOKEN_PATH);
 }
 
 /** Optional extension-id pin for the extension port, written by
  *  `npm run set-extension-id`. Empty (no file) = no pin: any installed extension
  *  passes the chrome-extension:// Origin check; with a pin only that id does. */
 export function resolveExtensionId(): string {
-  try {
-    return readFileSync(EXTENSION_ID_PATH, "utf8").trim();
-  } catch {
-    return "";
-  }
+  return readOptional(EXTENSION_ID_PATH);
 }

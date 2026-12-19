@@ -14,8 +14,8 @@ const arg = process.argv[2];
 if (arg === "--clear") {
   try {
     unlinkSync(pinPath);
-  } catch {
-    /* already absent */
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
   }
   console.log(`removed ${pinPath} — any installed extension is accepted again`);
 } else if (arg && /^[a-p]{32}$/.test(arg)) {

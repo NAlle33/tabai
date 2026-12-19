@@ -36,6 +36,7 @@ interface Pending {
   timer: NodeJS.Timeout;
   tool: string;
   started: number;
+  deadline: number;
   sent: boolean;
   frame: string; // pre-serialized request frame (already contains `id`)
 }
@@ -87,10 +88,13 @@ export class PendingCalls {
   }
 
   /** Register + (try to) send a call. `frame` must already include `id`. */
-  add(id: string, frame: string, tool: string, timeoutMs: number): Promise<unknown> {
-    timeoutMs = clampCallTimeout(timeoutMs);
+  add(id: string, frame: string, tool: string, timeoutMs: number, callerDeadline?: number): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      const inGrace = this.graceUntil > 0 && Date.now() < this.graceUntil;
+      const started = Date.now();
+      // Clamping a short remaining budget to 1 s must never extend the caller's deadline.
+      const deadline = Math.min(started + clampCallTimeout(timeoutMs), callerDeadline ?? Infinity);
+      if (deadline <= started) return reject(codedError("TIMEOUT", `Tool '${tool}' reached its deadline before dispatch`, true));
+      const inGrace = started < this.graceUntil;
       if (
         !this.opts.queueWhenDisconnected &&
         !inGrace &&
@@ -107,29 +111,30 @@ export class PendingCalls {
           ),
         );
       }
-      const started = Date.now();
-      const timer = setTimeout(() => {
-        // Read sent-ness BEFORE deleting: a call already written to the wire may
-        // have executed (we just didn't hear back in time). Marking it retryable
-        // would invite the agent to re-issue it under a NEW id — which the send-
-        // gate does NOT block — and double-run a non-idempotent tool. Only a
-        // still-queued (never-sent) call is safe to retry.
-        const wasSent = this.pending.get(id)?.sent ?? false;
-        this.pending.delete(id);
-        // The log keeps only a code; `sent` says whether the call may have run.
-        logEvent({ id, tool, event: "err", ms: Date.now() - started, error: "TIMEOUT", sent: wasSent });
-        reject(codedError("TIMEOUT", `Tool '${tool}' timed out after ${timeoutMs}ms`, !wasSent));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, tool, started, sent: false, frame });
+      const timer = setTimeout(() => this.expire(id), deadline - started);
+      this.pending.set(id, { resolve, reject, timer, tool, started, deadline, sent: false, frame });
       logEvent({ id, tool, event: "call", queued: !this.opts.isOpen() });
       this.trySend(id);
     });
+  }
+
+  private expire(id: string): void {
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.pending.delete(id);
+    clearTimeout(entry.timer);
+    // A written command may have run. Only a never-sent command is safe to retry.
+    const { tool, started, deadline, sent } = entry;
+    logEvent({ id, tool, event: "err", ms: Date.now() - started, error: "TIMEOUT", sent });
+    entry.reject(codedError("TIMEOUT", `Tool '${tool}' timed out after ${deadline - started}ms`, !sent));
   }
 
   /** Send a queued (never-sent) call if the peer is open. */
   trySend(id: string): void {
     const entry = this.pending.get(id);
     if (!entry || entry.sent || !this.opts.isOpen()) return;
+    // A reconnect can run before an overdue timer callback.
+    if (Date.now() >= entry.deadline) return this.expire(id);
     if (this.opts.write(entry.frame)) entry.sent = true;
     // else: leave unsent; a later onConnected() flush retries.
   }
@@ -190,6 +195,7 @@ export class PendingCalls {
     if (this.everConnected || this.opts.isOpen()) return;
     for (const [id, entry] of this.pending) {
       if (entry.sent) continue;
+      if (Date.now() >= entry.deadline) { this.expire(id); continue; }
       this.pending.delete(id);
       clearTimeout(entry.timer);
       entry.reject(codedError("NO_EXTENSION", this.notConnectedMessage()));

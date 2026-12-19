@@ -69,6 +69,7 @@ export class BridgeClient {
   private acknowledged: WebSocket | null = null;
   private acknowledgeTimer?: ReturnType<typeof setTimeout>;
   private tokenProvider: () => string;
+  private tokenUnavailable = false;
   // Stable per process → a reconnect (even to a freshly respawned broker)
   // re-attaches to the same session/tab-group.
   private sessionKey = randomUUID();
@@ -153,10 +154,20 @@ export class BridgeClient {
 
   private connect(): void {
     if (this.connecting || this.socketOpen()) return;
+    let url: string;
+    try {
+      url = this.url();
+      this.tokenUnavailable = false;
+    } catch {
+      this.tokenUnavailable = true;
+      this.warnOnce("token-read", "could not read bridge-token — check the file and its permissions. Retrying.");
+      this.scheduleReconnect();
+      return;
+    }
     this.connecting = true;
     let ws: WebSocket;
     try {
-      ws = new WebSocket(this.url(), { handshakeTimeout: 5000 });
+      ws = new WebSocket(url, { handshakeTimeout: 5000 });
     } catch {
       this.connecting = false;
       this.ensureBroker();
@@ -287,7 +298,7 @@ export class BridgeClient {
    *  stdio-ignored + windowsHide so it OUTLIVES this session and never inherits
    *  our stdio (which would tear it down when this session ends). */
   private ensureBroker(): void {
-    if (Date.now() < this.nextSpawnAt) return;
+    if (this.tokenUnavailable || Date.now() < this.nextSpawnAt) return;
     this.spawnAttempts++;
     this.nextSpawnAt = Date.now() + Math.min(2000 * 2 ** Math.min(this.spawnAttempts - 1, 2), 8000);
     if (this.spawnAttempts >= 3) {
@@ -334,7 +345,10 @@ export class BridgeClient {
     // The deadline is stamped when the call enters the transport queue, where its
     // timer starts (a loop-guard read may come first), so the broker never runs a
     // call that waited in the queue after this client has given up on it.
-    const enqueue = () => this.calls.add(id, withDeadline(frame, Date.now() + clampCallTimeout(timeoutMs)), tool, timeoutMs);
+    const enqueue = () => {
+      const deadline = Date.now() + clampCallTimeout(timeoutMs);
+      return this.calls.add(id, withDeadline(frame, deadline), tool, timeoutMs, deadline);
+    };
     // Internal panel diagnostics use the same at-most-once transport, but must
     // not appear as user work or overwrite its last error.
     if (!observe) return enqueue();
