@@ -225,18 +225,30 @@ try {
   browser = spawn(exe, args, { stdio: ["ignore", "ignore", "pipe"] });
   browser.stderr.on("data", recordBrowserLog);
   browser.on("error", error => { browserError = error; });
-  await new Promise((r) => setTimeout(r, 3000));
-  if (browserError) throw new Error(`Chromium failed to launch: ${browserError.message}`);
-  if (browser.exitCode !== null || browser.signalCode !== null) throw new Error("Chromium exited before the live suite started");
-  // Configure the disposable browser's downloads at browser scope. This never
-  // attaches a debugger to any page, leaving chrome.debugger free for the tools.
+  // Creation precedes the second line of DevToolsActivePort on a busy machine.
+  // Wait for the complete endpoint and a listening socket, never retry a browser mutation.
   const activePort = join(userDataDir, "DevToolsActivePort");
-  for (let i = 0; i < 240 && !existsSync(activePort); i++) {
-    if (browserError || browser.exitCode !== null || browser.signalCode !== null) throw new Error("Chromium failed during startup");
-    await new Promise(resolve => setTimeout(resolve, 250));
+  const readyBy = Date.now()+63000;
+  let debugPort, debugPath;
+  while (Date.now()<readyBy) {
+    if (browserError) throw new Error("Chromium failed to launch: "+browserError.message);
+    if (browser.exitCode !== null || browser.signalCode !== null) throw new Error("Chromium exited during startup");
+    if (existsSync(activePort)) {
+      const [port,path]=readFileSync(activePort,"utf8").trim().split(/\r?\n/);
+      if (/^[0-9]+$/.test(port) && /^\/devtools\/browser\/[a-f0-9-]{36}$/i.test(path)) {
+        const listening = await new Promise(resolve=>{
+          const socket=net.createConnection(Number(port),"127.0.0.1");
+          const finish=ok=>{socket.destroy(); resolve(ok);};
+          socket.setTimeout(500,()=>finish(false));
+          socket.once("error",()=>finish(false));
+          socket.once("connect",()=>finish(true));
+        });
+        if (listening) { debugPort=port; debugPath=path; break; }
+      }
+    }
+    await sleep(100);
   }
-  if (!existsSync(activePort)) throw new Error("Chromium did not expose its startup endpoint; see browser.log");
-  const [debugPort, debugPath] = readFileSync(activePort, "utf8").trim().split("\n");
+  if (!debugPath) throw new Error("Chromium did not expose its startup endpoint; see browser.log");
   const downloadDeadline = Date.now() + 35000;
   const downloadControl = await openCdpObserver(`ws://127.0.0.1:${debugPort}${debugPath}`, {
     timeoutMs: 35000, handshakeTimeout: 30000,
@@ -277,7 +289,7 @@ try {
       if (file === "smoke-real-chrome.mjs") testArgs.push("--require-scaled-display");
       // Observer-style suites read the extension through the browser's own CDP
       // endpoint instead of a page debugger the tools may hold.
-      if (["recipe-recording-live.mjs", "settings-save-live.mjs", "assistant-reading-live.mjs", "ref-map-live.mjs", "popup-live.mjs", "visual-presence-live.mjs", "sidepanel-live.mjs", "extension-reload.mjs", "two-session-isolation.mjs", "e2e-live.mjs"].includes(file)) testArgs.push(`ws://127.0.0.1:${debugPort}${debugPath}`);
+      if (["recipe-recording-live.mjs", "settings-save-live.mjs", "assistant-reading-live.mjs", "ref-map-live.mjs", "popup-live.mjs", "visual-presence-live.mjs", "sidepanel-live.mjs", "extension-reload.mjs", "two-session-isolation.mjs", "e2e-live.mjs", "assistant-mail-check-live.mjs"].includes(file)) testArgs.push(`ws://127.0.0.1:${debugPort}${debugPath}`);
       if (["keyboard-live.mjs", "browser-pointer-live.mjs"].includes(file)) testArgs.push(CI_PORT, CI_CLIENT_PORT);
       if (file === "browser-pointer-live.mjs") testArgs.push(`ws://127.0.0.1:${debugPort}${debugPath}`);
       const artifactIndex = process.argv.indexOf("--artifact-dir");
@@ -305,7 +317,7 @@ try {
   exitCode = 0;
   const suites = process.argv.includes("--display-smoke") ? ["smoke-real-chrome.mjs"]
     : singleSuite ? [singleSuite]
-    : ["recipe-recording-live.mjs", "settings-save-live.mjs", "assistant-reading-live.mjs", "assistant-web-live.mjs", "sidepanel-live.mjs", "visual-presence-live.mjs", "workflow-live.mjs", "perception-live.mjs", "keyboard-live.mjs", "browser-pointer-live.mjs", "ref-map-live.mjs", "navigation-live.mjs", "e2e-live.mjs", "two-session-isolation.mjs", "popup-live.mjs", "extension-reload.mjs"];
+    : ["recipe-recording-live.mjs", "settings-save-live.mjs", "assistant-reading-live.mjs", "assistant-web-live.mjs", "sidepanel-live.mjs", "visual-presence-live.mjs", "workflow-live.mjs", "perception-live.mjs", "keyboard-live.mjs", "browser-pointer-live.mjs", "ref-map-live.mjs", "navigation-live.mjs", "e2e-live.mjs", "two-session-isolation.mjs", "popup-live.mjs", "assistant-mail-check-live.mjs", "extension-reload.mjs"];
   for (const f of suites) {
     const c = await runTest(f);
     if (c !== 0) {
