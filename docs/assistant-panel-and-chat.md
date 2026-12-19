@@ -2,14 +2,15 @@
 
 Part of the [daily assistant](daily-assistant.md) guide.
 
-The control panel opens directly in one chat, simple on the surface. The header
-is one row:
+The control panel opens in chat or [Sedan sist](daily-assistant.md#sedan-sist)
+when there is new or priority work. **Idag** opens that overview from the header.
+**Chatt** returns to the composer. The chat header also contains
 - **☰** opens the conversation list;
 - the conversation's name;
 - **Mejl**, with a count of what waits for you;
 - **⚙︎** opens Inställningar.
 
-The composer stays at the bottom. It has **+** (attach files, local tools), the
+The composer stays at the bottom. It has **+** (attach files, document library, local tools), the
 chat model and send/stop. An empty chat shows a greeting and quick choices:
 - **Kolla mina mejl** and **Min dag** start those tasks directly, without a model
   call, exactly like the buttons in Mejl;
@@ -138,6 +139,8 @@ the menu offers:
   field never follows. It is marked `source: 'page'` with `pageSelection`, so the
   same origin lock applies to the turn that reads it, and **Dela** still offers
   the whole page.
+- **Bevaka med TabAI** opens a watch proposal for selected text on a public
+  page. Review it before saving. See [Watches](assistant-watches-and-routines.md#watches-bevakningar).
 - **Dela sidan med Tabai**: the same as **Dela**.
 - **Fråga Tabai om länken**: the panel opens and puts "Vad finns på <url>?" in the
   input, without the link's fragment or credentials. Nothing is opened or read
@@ -183,12 +186,35 @@ read. Filenames and short previews appear in the private conversation record.
 Attachments are untrusted source material and grant no extra permissions or send
 approval. Clearing or deleting the conversation also removes its files.
 
+### Document library
+
+Open **+ → Dokumentbibliotek → Lägg till dokument** to import a file directly on
+this computer. **Spara i biblioteket** beside a sent user attachment saves an
+independent copy. The same file types, local reader, OCR, validation and 10 MB
+limit apply. The library holds up to 100 documents and shares the 100 MB total
+with attachments. Shared pages, approval images and receipts cannot be saved
+through this shortcut.
+
+Search by filename and choose **Visa text** to inspect the extracted text locally
+in sections of up to 6,000 characters. The normal panel update lists document
+names and status only. Library text stays outside conversation search, model
+context and the model's file tool. **Bifoga i chatten** creates a fresh draft in
+the open conversation. The usual model and task sharing rules apply once you
+send it. **Ta bort** asks before removing the library document. Attached copies
+remain in their own conversations, and clearing a conversation keeps the library
+copy.
+
+### Finding and organizing conversations
+
 Create, search and select conversations in the conversation list (**☰**; fixed on
 the left from 768 px). Each conversation's **…** menu renames, clears or deletes it.
+**Fäst samtal** keeps an important conversation at the top across restarts.
+**Lossa samtal** returns it to its original place by last activity.
 **Sök sparat** searches saved conversation titles/messages, active and archived
 mail findings, cases, and extracted text from attachments actually sent in a
 conversation. It matches all entered words, ignoring letter case, locally without
-a model call or cloud request. Results show source, date and an excerpt. Open a
+a model call or cloud request. **Bara i samtal** limits the same search to titles
+and messages in all saved conversations. Results show source, date and an excerpt. Open a
 chat result to select its conversation and focus a matching message; an attachment
 result focuses its saved message. A mail result opens its original in the configured
 account, and a case result opens that case. Opening
@@ -198,6 +224,14 @@ unreadable sources show an incomplete-search warning. A search typed while the p
 is busy is kept, the latest one only, and runs when the panel is free. Each returned part is sorted
 newest first. If saved sources change while paging, the cursor is rejected and the
 search must restart. Deleted sources are checked again before opening.
+
+Choose **Förgrena här** on a question or answer to open a separate conversation
+with the user and assistant text through that message. The original conversation
+stays intact. The new messages have fresh IDs. Attachments, connected mail or
+cases, module dialogue, action cards, continuation controls and task links stay
+with the original. Branching runs no model or action. Send a new message when
+you want to continue.
+
 **Rensa meddelanden** clears the selected
 conversation; deleting it also removes its immediate rollback copy. Other
 conversations and saved mail/tasks remain. The private `assistant/chat.json` store
@@ -212,6 +246,29 @@ action may already be carried out and saved, and the panel says so without claim
 outcome: "Begäran togs emot och kan redan vara utförd. Panelens underlag är för stort för
 att visas säkert, så resultatet visas först när ett mindre samtal är valt i chatten.
 Kontrollera resultatet innan du försöker igen."
+
+With automatic retention enabled, only old, finished conversations are eligible.
+Pinned and selected conversations, activity logs, scheduled conversations,
+linked contexts, unfinished work, file drafts and unresolved approvals are kept.
+The cleanup also removes attachments owned by the removed conversations.
+
+### Choosing and comparing models
+
+Open the composer’s model menu and expand **Hjälp mig välja modell**. It uses
+local rules for the draft, attached material, privacy preference, complexity,
+cost and known connection status. You can set your own priorities. No draft is
+sent for advice. Only an explicit model choice changes the chat default.
+
+Replies and task cards show elapsed time and reported usage where available.
+**Inställningar → Kostnad** groups saved results by model and separates chat
+from tasks. The time includes tools and waiting. The average uses only timed
+results and the sum includes only results with reported costs. Counts show the
+coverage. Missing costs are unknown, including subscription prices. Branch
+copies do not count as additional calls. Removing conversations also removes
+their measurements from these totals. The separate Berget ledger retains its
+own billing period and budget rules.
+
+### Saved lists and continuing a reply
 
 Questions such as “Vilka bevakningar har jag?” show complete **Bevakningar** or
 **Rutiner** cards built from Tabai's saved lists. A plain list request needs no

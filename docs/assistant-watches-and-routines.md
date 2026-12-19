@@ -7,7 +7,8 @@ The read-only browser limits below describe guided access. With optional
 and routines also receive the entire ordinary MCP browser catalogue in their
 own per-run session, including signed-in access and actions without panel
 approval cards. Their schedules and result contracts remain unchanged; turning
-full access off restores the guided limits.
+full access off restores the guided limits. Trials and watches created from
+selected text always use read-only incognito access.
 
 ## Watches (Bevakningar)
 
@@ -15,16 +16,51 @@ Ask in the chat, for example "säg till när laddkabeln kostar under 400 kr" or
 "sammanfatta nyheter om X varje morgon". The agent proposes a card with:
 - the title and target (one public page address or one web search);
 - the condition;
-- the schedule: daily at a time, or every 1, 3, 6 or 12 hours;
-- the model and runs per day.
+- one or more local times on chosen weekdays, or every 1, 3, 6 or 12 hours,
+- the model and number of runs per day or week.
 
 The watch is saved only when you approve the card, and only while web access is
 on. At most 20 watches are kept in private `assistant/watches.json`.
 
+**From a page.** Turn on **Inställningar → Allmänt → Visa Tabai i
+högerklicksmenyn**. Select up to 240 characters of visible text on a public
+page, right-click and choose **Bevaka med TabAI**. The panel checks the active
+tab and address again. A form field, an embedded frame, mail, calendar, a
+local address or a link containing hidden parameters cannot be used. Open a
+public direct link if the page address contains a private token.
+
+Review the source and selection. Choose **Prisfall**, **Tillbaka i lager**,
+**Ändrad text** or **Passerat gränsvärde**. For numeric conditions select one
+number and check its unit. For stock, check the starting state. For a threshold,
+choose **Under** or **Över** and enter a number. The selection stays in the panel
+until you test or approve. **Godkänn och aktivera** saves the watch. Existing
+limits on duplicate addresses and titles also apply here.
+
+The model locates the corresponding field on each run. Tabai checks its
+`observed` quote against text read at the approved address or a verified
+redirect. An unreadable or ambiguous field is a failed check. The host compares
+the current reading with the last successful one, initially the selection.
+A price drop requires a lower value. A threshold must be crossed in the chosen
+direction, and a restock requires a transition from unavailable to available.
+Repeated readings on the same side of the threshold produce no new hit.
+
+**Try before approving.** Choose **Provkör** in the form or on a pending watch
+card. A trial uses the watch model and its usual cost for one run. The latest
+trial appears in **Bevakningar** until the controller restarts. It leaves the
+proposal pending and creates no schedule, conversation entry or notification.
+
+**Change times.** In **Bevakningar**, choose **Ändra tid**. Select weekdays
+and use **Lägg till tid** to add more local times, then **Spara schema**.
+The host accepts `time`, optional `additionalTimes` and optional `days`
+(Monday is 1, Sunday is 7). The original `time` and `hours` schedules still
+work. Time-based watches with excluded weekdays only catch up on a selected
+day after its first scheduled time. An edit never replays earlier time slots.
+
 **Model.** Watches use their own model, **Inställningar → Bevakningar**. Local
 Qwen 3.5 4B is the default and costs nothing. Codex and Claude draw on your usage
 limit, and Berget costs money per run; the card says so. There is no fallback:
-a missing local model stops the run with a message.
+a missing local model stops the run with a message. The conversation records the
+model used at launch. A model change applies to the next run.
 
 **Running.** A watch runs unattended in its own executor:
 - it uses only the web read tools and `watch_report`;
@@ -77,7 +113,10 @@ Two more runs count, judged by the host rather than the model:
 - a report from a run in which no web call that reads the target succeeded
   (`web_open`, `web_read` or `web_find`; for a search target also `web_search`).
   It is unreadable whatever the model reported, and the result carries Tabai's own
-  text instead of the model's summary.
+  text instead of the model's summary. For a page watch, a successful read must
+  match the watched URL or the verified destination of its navigation. Reading
+  another search result alone cannot confirm the target. The next comparison
+  uses the latest successful result still available in the history.
 
 Each result records its failure kind (`run`, `interrupted`, `disconnected`,
 `unavailable`, `stopped`) and is still shown as "Kunde inte köras". A successful
@@ -95,6 +134,12 @@ condition is met, a notice is sent, and a desktop notification unless watch
 notifications are off under **Inställningar → Bevakningar**; Chrome's own notification
 permission still applies.
 
+Under **Inställningar → Bevakningar → Tysta timmar**, set a start and end
+in your chosen time zone. The interval can cross midnight. Hits and automatic
+pauses still appear in the panel. The next scheduler check after the interval
+delivers one desktop digest if notifications are enabled. The pending count
+and a delivery ID survive a restart. No page text goes into the digest.
+
 **History and trend.** Each watch keeps its 10 latest results in `history`,
 including runs that could not run: time, status, `changed`, a summary of at most
 300 characters and an optional value. `lastResult` stays, whole, for older
@@ -108,6 +153,13 @@ shows a trend under the last result:
 - otherwise, the three latest summaries, folded under "Senaste resultaten".
 
 The message in **Bevakningar** ends with the value when there is one.
+
+**Samlad historik** combines retained results across watches. Filter by watch,
+outcome or period. Each graph shows readings in run order for one watch and
+unit. Select or focus a point to see its time, result and summary. **Historik**
+on a single watch opens that filter directly. **Före** and **Nu** highlight
+what changed between successful readings. A failed check never supplies a
+comparison value.
 
 **Finding them.** The row **Bevakningar** is pinned at the top of the
 conversation list. It shows how many are active and the next run, or "Pausade"
@@ -185,12 +237,16 @@ worker mode (`TABAI_ASSISTANT_CHAT=routine`) lists the chat tools without
 including the local and Berget runners, gets exactly that list, and the host
 refuses everything else. Cards the turn proposes wait in **Rutiner**; nothing is
 approved or carried out by itself. The answer is an `assistant` message headed
-"Rutin: {titel}".
+"Rutin: {titel}". Tabai confirms completion only after saving the answer. When
+the conversation reaches its message or byte limit, older finished entries
+make room for new ones. Pending replies remain in place.
 
 **A task routine** starts its task the way the morning check does (Kolla mejl and
 Min dag with the morning check's instructions), under the tasks' own mail and web
 rules, as a scheduled run. **Rutiner** gets a short message that follows the task
-and links to Mejl, where the result is.
+and links to Mejl, where the result is. Starting reserves the scheduled slot.
+Only the final outcome changes the failure count, once per task even if several
+accounts failed.
 
 **Failures and pause.** A routine counts failed runs like a watch: only the run's
 own failures count, a successful run clears the count, and the third in a row

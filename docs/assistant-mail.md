@@ -6,7 +6,9 @@ Part of the [daily assistant](daily-assistant.md) guide.
 
 **At the top:**
 - "Kollat <time>", when mail was last checked; during a check it says so, with
-  **Stoppa**. While reply cards are open for mail you had already opened, the same
+  **Stoppa**, the current account and reading step, and whether the model runs locally
+  or in the cloud. The panel announces step changes and keeps the stop control in place
+  as the saved-thread counter updates. While reply cards are open for mail you had already opened, the same
   line adds "· 3 mejl du öppnat men inte svarat på" (see
   [Opened mail without a reply](#opened-mail-without-a-reply));
 - a red row only when an account needs you, for example "Gmail behöver loggas in ·
@@ -14,6 +16,10 @@ Part of the [daily assistant](daily-assistant.md) guide.
   the help under Kontroller. Technical partial or unsupported gaps are amber and use
   **Visa status**, rather than presenting an action as required;
 - one main button, **Kolla mina mejl**;
+- account coverage and known gaps up front. **Kollat med begränsningar** includes
+  a count of rows without a readable date or threads with unread attachments. A
+  partial check also shows known remaining mail and folders, with **Fortsätt saknade
+  delar** when it can resume without manual help;
 - **⋯** for the other tasks and your shortcuts, **Ärenden**, and **Kontroller och
   konton** (coverage, the current run's controls and previous checks).
 
@@ -25,7 +31,9 @@ Part of the [daily assistant](daily-assistant.md) guide.
   on an uncertain send (see [Replies and interruption](#replies-and-interruption));
 - informational rows carry **Klar** directly;
 - **Klar för alla** marks every informational item done after a confirmation;
-- an account filter appears when there is more than one account.
+- an account filter appears when there is more than one account. Search saved mail by sender
+  or subject. The account, search and **Att göra** or **Klart** apply to the full saved list
+  before paging. **Klar på sidan** applies to the informational items on the page shown.
 
 **Opening a row** shows one card. It says in one sentence what to do and has one
 main button:
@@ -43,14 +51,32 @@ main button:
   **Skicka** sends: the saved text to the sourced recipient, with the same checks as
   before. It waits until an edited draft is saved ("Sparar utkastet…"). **Avbryt**
   or Escape sends nothing, and editing the text or a change to the mail closes the
-  question.
+  question. If another window changes the draft while you type, your text stays
+  in the editor. **Visa det sparade utkastet** lets you compare the saved version.
+  Choose **Behåll det sparade** or **Ersätt med min text** to resolve the conflict.
+- A new question or a new message in the same thread needs its own answer.
 - Below the main button are two small buttons: **Klar** (called **Inget svar
   behövs** on a card with Tabai's reply or a question about one, where it records
-  the no-reply feedback) and **Påminn mig** (tomorrow or next Monday at 08:00 in
-  your time zone). Where the main button is already Klar, only Påminn mig is shown.
+  the no-reply feedback) and **Påminn mig**. Choose tomorrow or next Monday at
+  08:00, or a date and time in your saved time zone. Missing minutes at a daylight
+  saving transition are rejected. A repeated minute uses the first occurrence. Where the main button is already Klar, only Påminn mig is shown.
 - **⋯** holds Öppna originalet, Visa vad Tabai läste, Kolla upp avsändaren, Chatta
   om detta, **Lär Tabai** (Kortare svar, Prioritera avsändaren) and, on a done mail,
   Flytta tillbaka.
+
+**⋯ → Sammanfatta tråden** asks the task model for decisions, unanswered
+questions and next steps. Tabai reads the selected thread in the selected
+account and tries to expand collapsed messages. The summary can use only that
+thread's verified text. An incomplete reading is labelled. No general browser,
+send, checkpoint or case-resolution tool can act during this task.
+
+**Jämför med AI-utkastet** shows the original and the changed text after an
+edit. Saving or sending alone never trains writing preferences. Choose
+**Godkänn redigeringen och lär in skrivstil** to extract fixed writing traits,
+such as greeting, sign-off, paragraph breaks and sentence length, from the
+saved edit. **Idag → Inlärd skrivstil** lets you inspect and forget them. The
+original and edited draft remain part of the private mail record. See
+[Sedan sist](daily-assistant.md#sedan-sist) for proposed commitments and cases.
 
 After **Klar**, **Ångra** reopens the item for six seconds; it follows the list,
 so Tab reaches it. Later, **⋯ → Flytta tillbaka** on a done mail in **Klart** does
@@ -130,6 +156,14 @@ The worker needs complete relevant conversation history, including sent replies,
 to judge whether a response is still needed. The last successful check is scoped
 to an account and task. Failed or partial checks do not move that boundary.
 
+During **Kolla mina mejl**, `browser_next_mail` lets the host select the verified
+Inbox and Sent views, discover incoming folders and open the next relevant thread.
+The model assesses each returned thread and saves a verified outcome before it
+gets the next one. Native direct reads of Gmail and Zoho avoid opening a message in
+the provider's web view. The guarded browser tools are available when the host
+cannot complete a reading. A fresh parsed inbox whose in-period rows all have
+saved outcomes can establish inbox coverage without opening an old thread again.
+
 ### Opened mail without a reply
 
 A mail check covers mail you opened and then forgot to answer, not only unread
@@ -157,7 +191,9 @@ outcome ([assistant-agent.ts](../src/assistant-agent.ts),
 - Reads of the inbox list return `inbox`: how many such rows remain and which to
   open next, newest first. At most 30 rows per account get outcomes in one check;
   beyond that the account is partial with "N äldre mejl hann inte kontrolleras", and
-  the next check continues.
+  **Ny kontroll** starts a fresh check for the remaining rows once all other
+  accounts are complete. **Fortsätt saknade delar** keeps the original allowance
+  while there is still interrupted work it can finish.
 - Gmail may issue an element reference on a native subject cell instead of its
   structural row. Tabai uses that exact visible cell to open the thread and bind
   its outcome to the original row. Sender, selection and action cells are not
@@ -193,9 +229,10 @@ outcome ([assistant-agent.ts](../src/assistant-agent.ts),
 - A reply card for a row that was already read when the check first saw it, in a
   state no earlier review covered, is marked opened. Mejl counts such open cards.
   A resumed check does not mark mail opened, since it may have opened it itself.
-  Mail Tabai opened without saving an outcome, such as in the account self-test, can
-  later look opened by you; providers that mark mail read when Tabai reads it make
-  that possible.
+  When Tabai opens an identified row that was unread or whose read state was unknown,
+  it saves the row and message version before opening it. Such a native opening,
+  including during an account self-test, is excluded from the count on later checks.
+  The local journal keeps only account IDs, row keys, versions and times.
 
 The local runner mirrors the same requirement from the host's results
 ([assistant-local-state.ts](../src/assistant-local-state.ts)).
@@ -295,10 +332,9 @@ references are resolved again on each use. Zoho's incoming folders are verified
 individually. The model still assesses new mail; previous assessments are not a
 recording to replay. Learning never sends mail or grants sending approval.
 
-With Full Tabai access enabled, learning checks start with the guarded mail tools;
-the full catalogue remains available as a fallback. Any raw `mcp_browser_call`
-marks a possible external effect and disables learning/reuse for that run, even
-for a read. The saved full-access preference and sending controls are unchanged.
+**Kolla mina mejl** uses its guarded mail tools at every web access level.
+The host can apply a verified preparation method before returning assessment work.
+Full Tabai access continues to apply to its other supported entry points.
 
 The same saved learning choice applies to manual checks, the daily check and
 check-mail routines. For example, ask “läs mina inkorgar klockan 12 varje dag och
@@ -393,6 +429,9 @@ readable.
 Each reviewed thread is checkpointed together with its findings. **Fortsätt saknade
 delar** reuses completed accounts/threads within that scan and retains its original
 scan-start boundary so later mail is still eligible for the next fresh check.
+If the run or model reaches its time limit, the host saves a partial result with
+the committed thread count and verified account gaps. The same continuation
+resumes the remaining work from those checkpoints.
 Starting another task preserves an unfinished scan in a private backed-up journal;
 continue it from **Mejl → ⋯ → Kontroller och konton → Tidigare kontroller**. Changing accounts or the scan
 range requires a new check. Uncertain sends are never resumed. A full-access MCP step is conservatively recorded

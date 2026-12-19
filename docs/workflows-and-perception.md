@@ -44,6 +44,26 @@ strings included. Parameters remain in page memory; they are not written to exte
 storage. Updating an unchanged recipe list preserves entered values. Closing or
 reopening the panel does not cancel or repeat a run.
 
+Use **Förhandsgranska steg** before starting. The server binds the parameters,
+validates every action against the actual tool schemas, checks tab membership and
+shows step order, destinations, targets and checks. A continuation marks its
+already verified prefix. No recipe action, page predicate, checkpoint claim or
+history write occurs. The read-only MCP tool `recipe_preview {name, tabId, parameters}`
+uses the same validation and checks membership through the session tab list. Actual
+page matches and outcomes remain runtime checks. The panel refuses a start from a
+preview if another process has replaced the stored recipe.
+
+For a missing or ambiguous target, open the relevant page in the selected tab.
+In the preview choose **Sök nytt mål** on a fixed main-page target. The picker
+looks for up to three similar visible controls with independently verified unique
+targets. Page labels are untrusted. Check the original and suggested target, then
+choose **Godkänn och spara målet** only if it represents the intended control.
+An identical selector in that step's result check is updated too, as shown before
+saving. The server rechecks the element and document identity, consumes a
+session-local suggestion valid for two minutes and verifies the recipe revision
+under the store lock. A stale suggestion fails closed. This never starts a run,
+repeats an action or authorizes a previously blocked checkpoint.
+
 **Historik** displays the last 100 runs in the server's existing shared local store,
 with outcome, timing, failed step and step classifications. It is not restricted to
 the currently selected session. Raw browser outputs/arguments are intentionally not
@@ -52,7 +72,10 @@ stored. **Visa sparad felbild** opens an already opted-in PNG directly in the pa
 chunks, and the viewer closes on view/session changes or disconnect. Retention may
 remove an image before it is opened; the panel reports that failure. Old servers
 without the debugging capability show an update instruction.
-Panel starts do not enable screenshot capture. The recipe picker displays up to 100
+By default panel starts capture no screenshots. Selecting **Spara bilder före och
+efter varje steg** opts into unredacted, local PNGs for one start. Use **Visa före**
+and **Visa efter** in the expanded step history. Step images are available only
+through the MCP session that captured them. The recipe picker displays up to 100
 recipes and explicitly reports truncation when the store is larger.
 
 The selected MCP process must stay running. A disconnect makes its live state
@@ -81,8 +104,20 @@ Open **Inställningar → Avancerat → Recept → Spara ett arbetsflöde**, sel
 session-owned tab and choose **Börja spela in**. Let the agent perform the flow,
 then **Stoppa och granska**. Review the targets, required inputs and result check
 for every step before **Spara granskat recept**. The agent can also control capture
-with `recipe_record`; saving remains an explicit panel review. Recording captures
-Tabai's tool steps, not manual browser gestures.
+with `recipe_record`. Saving requires an explicit panel review.
+
+To mix your own gestures with Tabai's actions, also select **Spela även in mina
+klick och formulärändringar i den här fliken** before starting. Only the panel
+can enable this option. Keep it open and stop from that panel. The isolated
+listener observes trusted primary clicks on controls and committed changes to
+native fields, checkboxes, radio buttons and single-select lists on the main
+HTTP(S) page. Leave a field to commit the change. It follows page loads in the
+same owned tab. Recording excludes other tabs, child frames, keystrokes, field
+values and synthetic page clicks. Each manual field becomes a required parameter.
+A file input, unsupported selection, missing acknowledgement or uncertain order
+prevents saving the draft. Changing session, losing ownership or closing the panel
+disconnects the listener. Discard an interrupted manual draft before restarting.
+Record one action at a time and verify all steps before saving.
 
 A successful action is not proof of an application's business result. Suggested
 address/field checks need review; choose an actual confirmation for a submission.
@@ -108,6 +143,14 @@ or replace an existing name. [Live recording tests](../test/recipe-recording-liv
 cover panel review and replay in a fresh tab.
 
 ## Build and operation diagnostics
+
+**Inställningar → Avancerat → Anslutning och kompatibilitet** checks the running
+extension, broker and selected MCP server automatically. The broker answers
+`broker-info` directly even without a session. The overview compares release
+versions, build identities, the protocol version and the server's minimum
+supported extension. A missing probe or an older peer without the metadata
+shows an unknown or unsupported status. The panel warns on disagreement, keeps
+the full diagnostic IDs below **Pågår** and never restarts a shared process.
 
 Version 0.15 adds `health.serverBuildId` and `health.extension.buildId`: SHA-256
 identities of the build's source, static extension assets, locked dependencies
@@ -208,8 +251,12 @@ publication can follow capture completion, so the same-document marker is briefl
 polled within a bounded budget without another capture. A capture
 failure, changed document or missing paint aborts before any key is dispatched.
 Ready documents skip the capture. Invalid key sequences are rejected before either
-capture or input. CDP does not offer an atomic readiness-and-key operation, so a
-later navigation can still race the dispatch; an uncertain input is never replayed.
+capture or input. With a `ref`, Tabai checks the document, target and focus again
+immediately before the first key or text insertion. A later key in the same
+sequence can follow a deliberate focus change such as Tab. Text insertion also
+requires an editable field when no `ref` was supplied. CDP cannot check and send
+input atomically, so a later navigation or focus change can still race dispatch.
+Tabai never replays uncertain input.
 The implementation is owned by [computer-input.ts](../extension/src/computer-input.ts).
 
 ## Trusted browser clicks
@@ -404,8 +451,9 @@ In 0.16, `recipe_run {name, tabId, parameters, resumable:true}` opts into durabl
 checkpoints. In **Recept**, select **Spara kontrollpunkter för säker återupptagning**.
 The recipe must use one explicit owned tab, fresh targets instead of stored refs,
 document IDs or coordinates (the refs in `fill_form` fields and its `submitRef` count
-too), and at least one declarative `expect`. Predicate
-expectations are excluded because executable code is not a safe resume probe.
+too), and at least one declarative expectation. Either step-level `expect` or
+`args.expect` on an input can establish a checkpoint. Defining both on one step
+or using a predicate in either place blocks the run before the first action.
 Existing recipe runs keep their previous behavior unless opted in.
 
 Stop after a complete step with a successful expectation. `recipe_checkpoints`
@@ -514,15 +562,30 @@ The first text block remains the legacy array of `{tool,ok,result|error}` entrie
 `structuredContent` adds `runId`, `ok`, `status`, timing, counts, 1-based `failedStep`
 and step details. `actionState` distinguishes not-started, dispatched (possibly
 executed) and completed actions. A failed or cancelled run sets MCP `isError:true`.
-Page JavaScript returning a data object with `ok:false` is still ordinary data.
-Batch image data is omitted; numbered-image mappings remain in the summary.
+Page JavaScript returns ordinary data even when it includes `ok:false` or fields
+such as `kind` and `base64`. Screenshot actions omit image data and keep
+numbered-image mappings in the summary. The batch saves files for
+`print_to_pdf` and the `export` action of `gif_creator`.
 
 ## History and storage
 
-`run_history` lists recent runs, or reads one `runId`; `includeScreenshot:true`
-returns an image block when available. A batch or recipe run must explicitly set
-`captureOnError:true` to save a failure PNG. Cancelled runs do not take screenshots.
+`run_history` lists recent runs or reads one `runId`. With `includeScreenshot:true`
+it also returns an image block when available. If a saved PNG is missing or damaged,
+an image request reports the error and metadata remains readable separately.
+A batch or recipe run must explicitly set
+`captureOnError:true` to save a failure PNG. Cancelled runs retain no screenshots.
 Screenshots contain visible page data and are not automatically redacted.
+
+`captureSteps:true` on `browser_batch`, `recipe_run` or `recipe_resume` captures the
+owned tab before target lookup and after each attempted step, including an outcome
+check or failure. `run_history {runId, image:{index:1, side:"before"}}` retrieves one
+PNG. Use `side:"after"` for the other. The index is 1-based within that run.
+PNG files are capped at 10 MiB each and 32 MiB in total per run. A missing tab,
+capture failure or exceeded limit marks the image set incomplete without changing
+the action result. Cancellation discards the set. Step files use the same private
+storage and retention as runs. The server hides their links and rejects requests
+from another MCP process, including a replacement after a restart. Legacy failure
+images retain their existing shared local storage behavior.
 
 History under `~/.claude-chrome-mcp/runs/` retains 100 runs and their associated
 images. It stores tool names, step times, status and error classifications, not

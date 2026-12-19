@@ -100,8 +100,9 @@ Verified usage settles a reservation. Only chat turns stream, for their reply
 preview, and Berget documents no usage on a stream, so each call of a chat turn
 keeps its full reservation as uncertain. Tasks, routines and watches call without
 streaming, so the usage Berget reports settles each of their reservations.
-Interrupted calls keep their full reservation as uncertain too; neither is ever
-counted as zero. Requests already in flight are not undone by lowering the limit.
+A cancellation before dispatch releases the reservation. Interruptions after
+dispatch keep the full reservation as uncertain when usage is unknown.
+Lowering the limit leaves requests already in flight unchanged.
 
 The source/account and exact-send validators apply with every backend and model.
 Account self-tests do not use an AI model.

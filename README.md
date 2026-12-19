@@ -12,7 +12,7 @@ Tabai was published as `claude-chrome-mcp` until September 2026. Existing instal
 
 ## Status: Claude-in-Chrome parity, plus resilience, CDP extras, multi-session & one-command setup
 
-Full CinC tool surface (multi-browser excepted — N/A for a single machine) **plus** extras CinC lacks: `wait_for`, `select_option`, `fill_form`, `recipe_save`/`recipe_list`/`recipe_run`, and more. The live suite exercises the tools against a fresh Chromium (`npm run test:ci`, see [test/ci-harness.mjs](test/ci-harness.mjs)). [GitHub Actions](.github/workflows/ci.yml) runs the Chrome-free suite plus typecheck on Ubuntu + Windows, and the `live` job runs the browser suite headless on Ubuntu.
+Full CinC tool surface (multi-browser excepted — N/A for a single machine) **plus** extras CinC lacks: `wait_for`, `select_option`, `fill_form`, `recipe_save`/`recipe_list`/`recipe_preview`/`recipe_run`, and more. The live suite exercises the tools against a fresh Chromium (`npm run test:ci`, see [test/ci-harness.mjs](test/ci-harness.mjs)). [GitHub Actions](.github/workflows/ci.yml) runs the Chrome-free suite plus typecheck on Ubuntu + Windows, and the `live` job runs the browser suite headless on Ubuntu.
 
 Highlights: auto-wait/actionability · `wait_for` · open-shadow-root traversal + iframe targeting incl. **cross-origin** (`allFrames` + frame-qualified `ref@frameId`; `file_upload` cannot reach a cross-site frame) · hierarchical `read_page` · network-idle nav · CDP keyboard input + reliable screenshot · `file_upload` / `upload_image` · `browser_batch` · recipes · `gif_creator` · **several Claude Code sessions at once**, each in its own isolated tab group (see Architecture).
 
@@ -20,7 +20,7 @@ By default, ref and coordinate clicks use untrusted page events (`isTrusted:fals
 
 ### Tools
 
-The authoritative list is in code: [shared/tool-names.ts](shared/tool-names.ts) (extension-dispatched tools) plus the server-orchestrated tools registered in [src/tool-catalog.ts](src/tool-catalog.ts) (`browser_batch`, `upload_image`, `recipe_save`, `recipe_list`, `recipe_run`, `recipe_checkpoints`, `recipe_resume`, `run_history`, `timeout_incidents`). By category:
+The authoritative list is in code: [shared/tool-names.ts](shared/tool-names.ts) (extension-dispatched tools) plus the server-orchestrated tools registered in [src/tool-catalog.ts](src/tool-catalog.ts) (`browser_batch`, `upload_image`, `recipe_save`, `recipe_list`, `recipe_record`, `recipe_preview`, `recipe_run`, `recipe_checkpoints`, `recipe_resume`, `run_history`, `timeout_incidents`). By category:
 
 POC: `tabs_context_mcp` · `tabs_create_mcp` · `navigate` · `get_page_text` · `javascript_tool`
 Core: `read_page` · `find` · `form_input` · `computer` (click/type/key/scroll/hover/drag/screenshot/wait) · `read_console_messages`
@@ -28,7 +28,7 @@ Advanced: `tabs_close_mcp` · `resize_window` · `read_network_requests`
 Reliability: `wait_for` (selector/text/predicate/networkIdle/exact URL/field value) · `select_option` · auto-wait/actionability baked into clicks + form_input
 Speed: `browser_batch` (prevalidated sequence, fresh targets, outcome checks and aggregate results)
 Perception: `read_page` compact mode · `read_page_diff` · `extract_table` · `resolve_target` · `screenshot_marked` (numbered main-frame click targets)
-Files/recipes: `file_upload` (local paths → file input) · `upload_image` (disk image or fresh screenshot → file input) · `recipe_save` / `recipe_list` / `recipe_run` (typed parameters, fresh targets and expectations; recipe_run injects a default tabId) · `run_history` (step timing/status, opt-in failure PNG)
+Files/recipes: `file_upload` (local paths → file input) · `upload_image` (disk image or fresh screenshot → file input) · `recipe_save` / `recipe_list` / `recipe_record` / `recipe_preview` / `recipe_run` (reviewable recordings, read-only preflight, typed parameters, fresh targets and expectations) · `run_history` (step timing and status, optional failure and before/after screenshots)
 Recording: `gif_creator` (start_recording / stop_recording / export / clear → animated GIF saved under `~/.claude-chrome-mcp/gifs/`)
 CDP tools: `print_to_pdf` (→ `~/.claude-chrome-mcp/pdfs/`) · `cookies` (get / domain-scoped clear) · `screenshot` (element/region clip) · `emulate_device` (size/DPR/mobile)
 Tabs/files: `tab_switch` · `file_drop` (drag-drop a local file onto a target) · `download` (arm → trigger → collect → saved path)
@@ -93,6 +93,10 @@ Setup and boundaries: [control panel](docs/workflows-and-perception.md#chrome-co
 
 The panel starts with **Din vardagsassistent**: check Gmail, Outlook and Zoho mail,
 follow up sent messages, prepare meetings, review the day and run saved instructions.
+**Idag** opens [Sedan sist](docs/daily-assistant.md#sedan-sist) with changes since
+the last panel opening, proposed commitments, rule setup and a weekly report.
+The [encrypted backup command](docs/daily-assistant.md#encrypted-backups) saves
+the local assistant profile to a separate file.
 One main chat holds questions, progress, results and approval cards, with settings
 and saved work accessible alongside it. Drag files into the composer or use
 **Bifoga filer**; choose text size under **Inställningar → Allmänt**. Chat about
@@ -210,6 +214,7 @@ javascript_tool  { text: "document.title", tabId: <id> }
 - Both broker ports (`:9223` extension, `:9225` clients) bind **127.0.0.1 only** — not reachable off-machine.
 - Browser pages are excluded at the WebSocket upgrade: `:9225` rejects any `Origin` header, and `:9223` requires a `chrome-extension://` Origin ([src/handshake-gate.ts](src/handshake-gate.ts)). Installed extensions are inside this trust boundary by default. To accept only this extension's Origin, copy its ID from the popup and run `npm run set-extension-id -- <id>`, then `npm run kill-broker`. The pin is stored in `~/.claude-chrome-mcp/extension-id`; `npm run set-extension-id -- --clear` removes it.
 - **Token auth is optional** (empty = disabled) for zero-friction local dev. Extension port: set `BRIDGE_TOKEN` env on the server/broker and the matching token in the extension popup. Client port: `npm run set-token` writes a 0600 token file that the server and broker both read ([src/auth.ts](src/auth.ts)); `BRIDGE_TOKEN` takes precedence. Harden before any non-loopback use.
+- Missing files leave the corresponding protection off. If the broker cannot read the extension ID or the token file it needs, it logs the filename and stops before opening either port. Check the file and its permissions. The MCP client retries token reads automatically.
 - The popup's **Bridge URL** accepts only a `ws://` address on `127.0.0.1`, `localhost` or `[::1]` without a query or fragment, and its token field is a password field. The service worker checks a stored address again before handing it to the offscreen socket, which otherwise uses the default `ws://127.0.0.1:9223` ([bridge-url.ts](extension/src/bridge-url.ts)).
 - **Trusted-local posture:** the Origin gate does not authenticate native processes, which can supply arbitrary headers. With no token, a local process can supersede the extension under newest-connection-wins, spoof tool results, or pose as a client. Tokens remain optional; the extension-id pin narrows accepted browser extensions, not native processes.
 - **Per-session isolation does not depend on the token.** Each Claude Code session owns its own tab group, keyed by a broker-authoritative `sessionId` a sibling session cannot forge; a missing sessionId fails closed. Details: [CLAUDE.md → Security invariants](CLAUDE.md#security-invariants-do-not-weaken) and [docs/architecture-map.md → Security](docs/architecture-map.md#security).

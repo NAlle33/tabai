@@ -10,7 +10,9 @@ Part of the [daily assistant](daily-assistant.md) guide.
 off by default. It gives Codex, Claude, Berget and local models the ordinary
 Tabai MCP browser catalogue, including JavaScript evaluation, cookies, storage,
 uploads, downloads, screenshots, PDF, batches and recipes. It applies to chat,
-mail tasks, watches and routines. The previous guided settings remain saved;
+other mail tasks, watches and routines. **Kolla mina mejl** uses only its separate
+account-bound mail tools and any guided public-web reading allowed by the mail
+settings. Its verified mail observations can still be continued. The previous guided settings remain saved;
 turning full access off restores their effect.
 
 Full access uses your normal Chrome profile in its own session-owned tabs. The
@@ -30,8 +32,10 @@ an image.
 
 The private worker exposes `mcp_browser_tools` to discover the real server's tool
 names and exact schemas (paginated, or one tool by name), and `mcp_browser_call`
-to call one. The ordinary MCP server validates the arguments; no browser schema
-catalogue is copied into the assistant. Native provider tools remain disabled.
+to call one. Ordinary full-access chat receives the catalogue descriptions and input
+schemas for `tabs_context_mcp`, `navigate` and `read_page` in `workflow_context`,
+so it can call these tools immediately. Other tools are discovered on demand.
+The MCP server validates each call and enforces tab ownership. Native provider tools remain disabled.
 Chat keeps its full-access session between turns. Other runs close theirs on
 completion. Changing the web settings, stopping full-access work, deleting its
 conversation, or 30 minutes of inactivity closes the owned session. Revocation

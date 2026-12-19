@@ -1,8 +1,8 @@
 # Daily assistant
 
-The control panel opens on the daily assistant: one chat for mail, meetings, the day's
-overview, web lookups, watches and routines. This page lists the topic guides and the
-records the assistant keeps; the guides hold the details.
+The daily assistant brings mail, meetings, web lookups, watches and routines
+together in the control panel. Use **Idag** for the overview and **Chatt** for
+the conversation.
 
 ## Guides
 
@@ -24,6 +24,81 @@ records the assistant keeps; the guides hold the details.
 
 The executable task/result contract is [shared/assistant.ts](../shared/assistant.ts),
 with the main UI in [assistant-panel.ts](../extension/src/assistant-panel.ts).
+
+## Sedan sist
+
+**Idag** compares saved results with the last time the panel opened in this
+browser profile. Only the opening time is stored in the browser for that purpose.
+New work, priority items, proposals and approaching case deadlines can bring the
+overview forward on opening. **Visa alla** includes older work. Select a row to
+open its source. Open the history in the corresponding MCP session for failed
+workflow steps. The overview reads saved data and reports gaps. Run a fresh mail
+check or set a morning routine to update the underlying evidence.
+
+- Review promises and requests detected in Swedish source quotes. Verify the
+  original mail, owner and deadline before accepting. A date without a time
+  suggests 09:00. Relative dates use the first observation of that message,
+  and working days count Monday through Friday without a holiday calendar.
+  Unknown times need your input. Mark commitments complete separately from
+  marking the mail done. Reminders use the first connected, awake scheduler
+  pulse after the deadline and Chrome's optional notification permission.
+- Messages with the same normalized subject in one account can be linked after
+  review. The invoice rule can propose a new case for a single mail. Linking
+  preserves each message's own send approval.
+- **Automatiseringsregler** saves one rule per event. Pause, replace or remove
+  a rule there. A waiting rule prepares reviewable follow-up text after the
+  selected number of days since the message was first observed. A price rule
+  uses numeric SEK or kr results from one watch or all watches. It shares the
+  watch notification settings. A meeting rule combines saved material during
+  the chosen lead time when the start time is known. A failed workflow rule
+  offers a recovery suggestion. Rules never retry a step, send, buy or pay.
+- In the chat, try “När en faktura kommer via mejl, föreslå ett ärende” or
+  “När priset understiger 5 000 kr, avisera mig”. Under **Schemalägg med egna
+  ord** or in chat, try “Kontrollera mejlen varje vardag kl 08” or
+  “Veckorapport varje fredag kl 15”. Review the parsed proposal under **Idag**.
+  Only confirmation activates it. Mail, day, meeting and follow-up schedules
+  become regular task routines. The weekly report summarizes the last seven
+  days of saved results and open work locally. The latest scheduled copy is
+  kept on the panel. Schedules use the assistant's time zone.
+- **Personliga arbetslägen** saves account, priority and watch filters. Modes
+  affect the overview only. **Uppdragens resultat och kostnad** filters recent
+  task history by time period, with outcome, duration and reported model cost.
+  The available history is the current task and up to 20 previous tasks.
+- **Automatisk datarensning** is opt-in. The connected scheduler checks daily.
+  The chosen age applies to completed checks, review records and inactive
+  conversations with their attachments. Ongoing work, uncertain actions,
+  selected or pinned conversations, background logs, library documents,
+  mail and cases remain protected. Separate backups retain their own contents.
+
+## Encrypted backups
+
+Use the built CLI while the profile is idle. Set the same data directory as the
+running assistant if you use a custom location. The CLI honors
+`CCMCP_MODULE_CONFIG_DIR`, then `CCMCP_CONFIG_DIR`, then the default
+`~/.claude-chrome-mcp`. Use a private location outside the repository.
+
+```sh
+npm run backup -- create /private/path/assistant.tabai
+npm run backup -- restore /private/path/assistant.tabai /private/path/restored-profile
+```
+
+Enter a passphrase of at least 12 characters at the hidden prompt. For automation
+supply one line on standard input. Losing the passphrase makes the archive
+unrecoverable. The archive uses scrypt and AES-256-GCM, with fresh salt and IV.
+Creation refuses a changing snapshot, unreadable records or an existing file.
+Restore verifies the archive before creating a new directory. It never replaces
+an existing profile. To use the restored profile, set `CCMCP_CONFIG_DIR` to the
+new directory for the broker and MCP server and point any module directory
+override there too. Restart the components when idle. Review accounts and
+settings before enabling automatic replies, watches, routines, retention and
+morning or weekly schedules again.
+
+The size limit is 256 MiB. The archive includes private settings, cases, chat,
+mail history, the document library, attachments, saved methods, watches,
+routines and workflow run metadata. Session-bound workflow images are excluded.
+Credentials such as API keys and provider token files, browser profiles, logs,
+machine verification, billing ledgers, installed modules and their records
+are outside this backup. Treat the restored directory as sensitive plaintext.
 
 ## Private local records
 
